@@ -47,43 +47,79 @@ function remembered(): string | null {
 // ---------------------------------------------------------------- preview
 
 let painter: Painter | null = null;
-let building = 0;
+let wanted = 0; // counts every change; `built` is the change the preview shows
+let built = 0;
+let builder: Promise<void> | null = null;
 let frameTime = 0; // position shown while rendering
 
 const currentCover = () => ownCover ?? foundCover;
 const names = (): Names => ({ title: fields.title.value.trim(), artist: fields.artist.value.trim(), album: fields.album.value.trim() });
 const sample: Names = { title: 'Your song', artist: 'Your artist name', album: 'Your album' };
 
-/** Builds the scene for what is on the page now. Returns null if a newer build has started meanwhile. */
-async function makeScene(): Promise<Scene | null> {
-  const id = ++building;
-  const cover = currentCover() ?? blank;
-  const text = audio ? names() : sample;
-  await loadFonts(Object.values(text));
-  if (id !== building) return null;
-  const scene = await buildScene(format, cover, text, audio ? player.duration : 214);
-  if (id === building) return scene;
-  closeScene(scene);
-  return null;
+/** Draws what is on the page now. One at a time: changes made meanwhile are drawn once, together, afterwards. */
+function refresh(): Promise<void> {
+  wanted++;
+  builder ??= (async () => {
+    try {
+      while (built !== wanted) {
+        const now = wanted;
+        await rebuild().catch((e: unknown) => {
+          if (now === wanted) throw e; // otherwise something newer is waiting: try that
+        });
+        built = now;
+      }
+    } finally {
+      builder = null;
+    }
+  })();
+  return builder;
 }
 
-async function refresh(): Promise<void> {
-  const scene = await makeScene();
-  if (!scene) return;
-  const old = painter?.scene;
-  canvas.width = scene.W;
-  canvas.height = scene.H;
+const redraw = () => void refresh().catch((e: unknown) => console.error('The preview could not be drawn.', e));
+
+/** The finished scene of each format, as long as cover and names stay the same: going back to a format is then free. */
+const kept = new Map<string, Scene>();
+let keptFor: { cover: Cover; words: string } | null = null;
+
+async function rebuild(): Promise<void> {
+  const { layout } = format;
+  const cover = currentCover() ?? blank;
+  const text = audio ? names() : sample;
+  const total = audio ? player.duration : 214;
+  const words = JSON.stringify([text, total]);
+  const same = keptFor?.cover === cover && keptFor.words === words;
+  let scene = same ? kept.get(layout) : undefined;
+  if (!scene) {
+    await loadFonts(Object.values(text));
+    scene = await buildScene({ layout }, cover, text, total);
+  }
+  const stale = same ? [] : [...kept.values()];
+  if (!same) {
+    kept.clear();
+    keptFor = { cover, words };
+  }
+  kept.set(layout, scene);
+  if (canvas.width !== scene.W || canvas.height !== scene.H) [canvas.width, canvas.height] = [scene.W, scene.H];
   $('frame').style.setProperty('--r', String(scene.W / scene.H));
   painter = new Painter(canvas.getContext('2d')!, scene);
-  if (old) closeScene(old);
+  stale.forEach(closeScene);
   tint();
   paint();
+}
+
+/** Leaves only the scene on show: rendering needs the memory more. */
+function keepOnlyCurrent(): void {
+  for (const [layout, scene] of kept) {
+    if (scene === painter?.scene) continue;
+    closeScene(scene);
+    kept.delete(layout);
+  }
 }
 
 let later = 0;
 function refreshSoon(): void {
   clearTimeout(later);
-  later = window.setTimeout(() => void refresh(), 120);
+  later = window.setTimeout(redraw, 120);
 }
 
 /** The page wears the colours of the current cover. */
@@ -114,8 +150,13 @@ function paint(): void {
   painter.paint(t, (n === 48 ? a.bars48 : a.bars42).subarray(f * n, f * n + n), a.bass[f]);
 }
 
-function loop(): void {
-  if (phase === 'edit' ? player.playing : phase === 'empty' && !calm.matches) paint();
+let painted = 0;
+function loop(now = 0): void {
+  // at the frame rate of the video: phones with fast screens would only waste power on more
+  if ((phase === 'edit' ? player.playing : phase === 'empty' && !calm.matches) && now - painted > 1000 / fps - 4) {
+    painted = now;
+    paint();
+  }
   requestAnimationFrame(loop);
 }
 
@@ -165,7 +206,7 @@ function coverChanged(note?: string): void {
   if (note !== undefined) $('coverNote').textContent = note;
   $<HTMLImageElement>('thumb').src = shrinkUrl(currentCover() ?? blank);
   show();
-  void refresh();
+  redraw();
 }
 
 function shrinkUrl(c: Cover): string {
@@ -190,7 +231,7 @@ async function openSong(file: File): Promise<void> {
   audio = null;
   foundCover = ownCover = null;
   go('loading');
-  void refresh();
+  redraw();
   try {
     await checked; // a song can be dropped before the browser has answered
     if (!canRender || job.signal.aborted) return;
@@ -327,6 +368,7 @@ async function render(): Promise<void> {
   try {
     await refresh(); // whatever was typed last must be in the video
     if (!painter) throw new Error('No scene.');
+    keepOnlyCurrent();
     if (await lowOnSpace(seconds, fps)) $('keep').textContent += ' Storage space is low, so this may not fit.';
     const file = await exportVideo(painter.scene, audio, fileName(), job.signal, (time, share) => {
       frameTime = time;
@@ -403,7 +445,7 @@ for (const f of FORMATS) {
     } catch {
       // storage is blocked: the choice just isn't remembered
     }
-    void refresh();
+    redraw();
   });
   label.append(input, box);
   $('formats').append(label);
@@ -465,7 +507,8 @@ addEventListener('beforeunload', (e) => {
 });
 
 show();
-void refresh().then(loop);
+redraw();
+loop();
 void cleanUp();
 const checked = pickFps().then((f) => {
   if (f) fps = f;

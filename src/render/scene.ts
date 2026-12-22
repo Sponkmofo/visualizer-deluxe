@@ -1,11 +1,15 @@
-import { css, phonePalette, playerPalette, random, type Accent, type Palette, type Rgb } from './color';
-import { LAYOUTS, type Format, type Layout } from './layouts';
+import { shrink } from './bitmap';
+import { css, phonePalette, playerPalette, type Accent, type Palette, type Rgb } from './color';
+import type { ComposeReply, ComposeRequest } from './compose.worker';
+import { LAYOUTS, PHONE, type Format, type Layout } from './layouts';
 import { bend, Pen } from './pen';
 import { putText, textWidth, type Weight } from './text';
 
+export { shrink };
+
 export interface Cover {
   /** Square, at most 1200 px. */
-  image: HTMLCanvasElement;
+  image: HTMLCanvasElement | OffscreenCanvas;
   accent: Accent;
 }
 
@@ -37,6 +41,7 @@ export interface Scene {
   prog: { x0: number; x1: number; y: number; half: number; knob: number; timeY: number };
   digits: DigitArt;
   viz: { box: [number, number, number, number]; gap?: [number, number]; count: 48 | 42; radius: number; top: string; bottom: string };
+  /** `noise` is a small tile that repeats. */
   phone?: { backdrop: ImageBitmap; halo: ImageBitmap; noise: ImageBitmap };
 }
 
@@ -51,6 +56,8 @@ export const GLYPHS = '0123456789:-';
 export const PHASES = 4; // quarter-pixel positions
 export const GLYPH_PAD = 2;
 
+type Moving = (() => Promise<TickerArt>)[];
+
 const WHITE: Rgb = [255, 255, 255];
 const SS = 2; // supersampling of text and icons
 const TICKER_PAD = 6;
@@ -59,66 +66,46 @@ function canvas(w: number, h: number): CanvasRenderingContext2D {
   const c = document.createElement('canvas');
   c.width = w;
   c.height = h;
-  const ctx = c.getContext('2d', { willReadFrequently: true });
+  const ctx = c.getContext('2d');
   if (!ctx) throw new Error('This device has run out of memory for drawing.');
   return ctx;
 }
 
-/** Draws at double size and averages down, so letters look the same on every system. */
-function smooth(w: number, h: number, draw: (ctx: CanvasRenderingContext2D) => void): CanvasRenderingContext2D {
-  const big = canvas(w * SS, h * SS);
-  big.scale(SS, SS);
-  draw(big);
+const BAND = 256; // rows drawn at once
+let band: CanvasRenderingContext2D | null = null;
+
+/**
+ * Draws at double size and averages down, so letters look the same on every system. Works in bands on one
+ * small canvas that is used again: a whole double-size frame is 33 MB, and a few of those can close the page on a phone.
+ * `draw` runs once per band.
+ */
+async function smooth(w: number, h: number, draw: (ctx: CanvasRenderingContext2D) => void): Promise<ImageBitmap> {
+  band ??= canvas(1080 * SS, BAND * SS);
+  if (band.canvas.width < w * SS) band.canvas.width = w * SS;
   const out = canvas(w, h);
   out.imageSmoothingQuality = 'low'; // plain bilinear: exactly the average of 2x2 pixels
-  out.drawImage(big.canvas, 0, 0, w, h);
-  big.canvas.width = 0; // give the memory back right away
-  return out;
-}
-
-/** Repeated halving keeps large covers clean in browsers with simple scaling. */
-export function shrink(src: CanvasImageSource, sx: number, sy: number, side: number, to: number): HTMLCanvasElement {
-  let size = side;
-  let cur: CanvasImageSource = src;
-  let [x, y] = [sx, sy];
-  for (;;) {
-    const next = Math.max(to, Math.ceil(size / 2));
-    const c = canvas(next, next);
-    c.imageSmoothingQuality = 'high';
-    c.drawImage(cur, x, y, size, size, 0, 0, next, next);
-    if (next === to) return c.canvas;
-    [cur, x, y, size] = [c.canvas, 0, 0, next];
+  for (let y = 0; y < h; y += BAND) {
+    const rows = Math.min(BAND, h - y);
+    band.save();
+    band.clearRect(0, 0, band.canvas.width, band.canvas.height);
+    band.scale(SS, SS);
+    band.translate(0, -y);
+    draw(band);
+    band.restore();
+    out.drawImage(band.canvas, 0, 0, w * SS, rows * SS, 0, y, w, rows);
   }
+  const art = await createImageBitmap(out.canvas);
+  out.canvas.width = 0; // phones run out of memory if this waits for the browser to tidy up
+  return art;
 }
 
-function erf(x: number): number {
-  const t = 1 / (1 + 0.3275911 * Math.abs(x));
-  const y = 1 - ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t * Math.exp(-x * x);
-  return x < 0 ? -y : y;
-}
-
-/** A Gaussian-blurred rectangle, computed exactly as the product of two 1-D profiles. */
-function softBox(W: number, H: number, x0: number, y0: number, x1: number, y1: number, sigma: number, scale = 1) {
-  const edge = (n: number, a: number, b: number) =>
-    Float32Array.from({ length: n }, (_, i) => {
-      const p = (i + 0.5) * scale;
-      return (erf((p - a) / (sigma * Math.SQRT2)) - erf((p - b) / (sigma * Math.SQRT2))) / 2;
-    });
-  return { x: edge(W, x0, x1), y: edge(H, y0, y1) };
-}
-
-function gradientAt(stops: [Rgb, Rgb, Rgb], t: number): Rgb {
-  const [a, b, k] = t < 0.5 ? [stops[0], stops[1], t * 2] : [stops[1], stops[2], t * 2 - 1];
-  return [0, 1, 2].map((c) => a[c] + (b[c] - a[c]) * k) as Rgb;
-}
-
-function label(L: { px: number }, color: Rgb): DigitArt {
+async function label(L: { px: number }, color: Rgb): Promise<DigitArt> {
   const probe = canvas(1, 1);
   const digit = Math.max(...[...'0123456789'].map((c) => textWidth(probe, c, 500, L.px)));
   const widths: Record<string, number> = {};
   for (const c of GLYPHS) widths[c] = c >= '0' && c <= '9' ? digit : textWidth(probe, c, 500, L.px);
   const tile: [number, number] = [Math.ceil(digit) + GLYPH_PAD * 2 + 1, L.px + 10];
-  const sheet = smooth(tile[0] * GLYPHS.length, tile[1] * PHASES, (ctx) => {
+  const sheet = await smooth(tile[0] * GLYPHS.length, tile[1] * PHASES, (ctx) => {
     ctx.fillStyle = css(color);
     [...GLYPHS].forEach((c, i) => {
       for (let p = 0; p < PHASES; p++) {
@@ -127,34 +114,46 @@ function label(L: { px: number }, color: Rgb): DigitArt {
       }
     });
   });
-  return { sheet: sheet.canvas as unknown as ImageBitmap, tile, base: L.px, widths };
+  return { sheet, tile, base: L.px, widths };
 }
 
-function ticker(text: string, x: number, y: number, weight: Weight, px: number, color: Rgb, width: number): TickerArt {
+async function ticker(text: string, x: number, y: number, weight: Weight, px: number, color: Rgb, width: number): Promise<TickerArt> {
   const probe = canvas(1, 1);
   const loop = Math.round(textWidth(probe, text, weight, px)) + Math.round(px * 1.8);
   const w = width + TICKER_PAD;
   const h = Math.round(px * 1.35);
-  const strip = smooth(loop + w + TICKER_PAD, h, (ctx) => {
+  const strip = await smooth(loop + w + TICKER_PAD, h, (ctx) => {
     ctx.fillStyle = css(color);
     // repeated, so the loop has no seam
     for (let k = 0; k < Math.floor(w / loop) + 2; k++) putText(ctx, text, TICKER_PAD + k * loop, px, weight, px);
   });
-  return { strip: strip.canvas as unknown as ImageBitmap, x: x - TICKER_PAD, y: y - px, w, h, loop, fade: Math.round(px * 0.9) };
+  return { strip, x: x - TICKER_PAD, y: y - px, w, h, loop, fade: Math.round(px * 0.9) };
+}
+
+/** The pen with letters, which only the page can draw. */
+class TextPen extends Pen {
+  constructor(override readonly ctx: CanvasRenderingContext2D) {
+    super(ctx);
+  }
+
+  text(x: number, y: number, text: string, weight: Weight, px: number, fill: Rgb, centered = false): void {
+    this.ctx.fillStyle = css(fill);
+    putText(this.ctx, text, centered ? x - textWidth(this.ctx, text, weight, px) / 2 : x, y, weight, px);
+  }
 }
 
 /** Draws a name; shrinks it slightly if that is enough, otherwise hands it over to a ticker. */
-function namer(pen: Pen, tickers: TickerArt[]) {
+function namer(pen: TextPen, tickers: Moving) {
   return (text: string, x: number, y: number, weight: Weight, px: number, color: Rgb, max: number, centered = false) => {
     if (!text) return;
     let size = px;
     while (textWidth(pen.ctx, text, weight, size) > max && size > px * 0.85) size -= 1 / 3;
     if (textWidth(pen.ctx, text, weight, size) <= max) pen.text(x, y, text, weight, size, color, centered);
-    else tickers.push(ticker(text, Math.round(centered ? x - max / 2 : x), y, weight, px, color, Math.round(max)));
+    else tickers.push(() => ticker(text, Math.round(centered ? x - max / 2 : x), y, weight, px, color, Math.round(max)));
   };
 }
 
-function drawPlayer(p: Pen, L: Layout, c: Palette, names: Names, tickers: TickerArt[]): void {
+function drawPlayer(p: TextPen, L: Layout, c: Palette, names: Names, tickers: Moving): void {
   const { K, head, ctrl } = L;
   const name = namer(p, tickers);
 
@@ -209,78 +208,11 @@ function drawPlayer(p: Pen, L: Layout, c: Palette, names: Names, tickers: Ticker
   if (L.card) p.at(0, 0).rr(...L.card, 30, c.card);
 }
 
-function drawArt(ctx: CanvasRenderingContext2D, cover: Cover, [x, y, size]: [number, number, number], radius: number): void {
-  ctx.save();
-  ctx.beginPath();
-  ctx.roundRect(x, y, size, size, radius);
-  ctx.clip();
-  ctx.imageSmoothingQuality = 'high';
-  const img = cover.image.width > size ? shrink(cover.image, 0, 0, cover.image.width, size) : cover.image;
-  ctx.drawImage(img, x, y, size, size);
-  ctx.restore();
-}
-
-/** Fixed dither: about one level up or down, so the gradient never bands after compression. */
-function dither(): () => number {
-  const rnd = random(3);
-  return () => (rnd() - rnd()) * 0.9;
-}
-
-function playerScene(L: Layout, cover: Cover, names: Names, total: number): Scene {
-  const { W, H, K } = L;
-  const c = playerPalette(cover.accent);
-  const tickers: TickerArt[] = [];
-  const ui = smooth(W, H, (ctx) => drawPlayer(new Pen(ctx), L, c, names, tickers));
-  drawArt(ui, cover, L.art, Math.round(24 * K));
-
-  // gradient and cover shadow are computed in floating point and dithered, then the rest goes on top
-  const img = ui.getImageData(0, 0, W, H);
-  const px = img.data;
-  const [ax, ay, n] = L.art;
-  const sh = softBox(W, H, ax, ay + 14, ax + n, ay + n + 14, 24);
-  const noise = dither();
-  for (let y = 0, i = 0; y < H; y++) {
-    const g = gradientAt(c.gradient, y / (H - 1));
-    for (let x = 0; x < W; x++, i += 4) {
-      const a = px[i + 3] / 255;
-      const dark = 1 - 0.5 * sh.x[x] * sh.y[y];
-      const d = noise();
-      for (let k = 0; k < 3; k++) px[i + k] = g[k] * dark * (1 - a) + px[i + k] * a + d;
-      px[i + 3] = 255;
-    }
-  }
-  ui.putImageData(img, 0, 0);
-  const pitch = (L.viz[2] - L.viz[0] - (L.vizGap ? L.vizGap[1] - L.vizGap[0] : 0)) / 48;
-  return {
-    W, H, total, tickers,
-    still: ui.canvas as unknown as ImageBitmap,
-    prog: { x0: L.prog.x0, x1: L.prog.x1, y: L.prog.y, half: 5 * K, knob: 12 * K, timeY: L.prog.y + Math.round(17 * K) + L.prog.px },
-    digits: label(L.prog, c.soft),
-    viz: { box: L.viz, gap: L.vizGap, count: 48, radius: pitch * 0.3, top: css(c.light), bottom: css(c.accent) },
-  };
-}
-
 // ---------------------------------------------------------------- phone mock-up
 
-const PW = 1080;
-const PH = 1920;
-const SCREEN = [170, 153, 913, 1764] as const;
-const PHONE_ART: [number, number, number] = [209, 392, 662];
-const PHONE_CARD = [195, 1556, 888, 1800] as const;
-const PHONE_VIZ: [number, number, number, number] = [226, 1582, 857, 1722];
-
-function drawBody(p: Pen): void {
-  for (const [a, b, c, d] of [[127, 441, 140, 504], [127, 562, 140, 690], [127, 725, 140, 852], [942, 650, 955, 852]]) {
-    p.rr(a, b, c, d, 4, [44, 41, 47]);
-    p.rr(a + 2, b + 2, c - 2, d - 2, 3, [112, 106, 118]);
-  }
-  const metal: [number, Rgb][] = [[0, [38, 35, 41]], [2, [176, 169, 182]], [4, [120, 113, 127]], [7, [66, 61, 71]], [10, [0, 0, 0]]];
-  for (const [i, col] of metal) p.rr(134 + i, 117 + i, 949 - i, 1800 - i, 128 - i, col);
-}
-
-function drawScreen(p: Pen, c: Palette, names: Names, tickers: TickerArt[]): void {
+function drawScreen(p: TextPen, c: Palette, names: Names, tickers: Moving): void {
   const name = namer(p, tickers);
-  p.rr(...PHONE_CARD, 26, c.card);
+  p.rr(...PHONE.card, 26, c.card);
 
   // status bar
   p.text(307, 216, '9:41', 600, 33, WHITE, true);
@@ -337,128 +269,69 @@ function drawScreen(p: Pen, c: Palette, names: Names, tickers: TickerArt[]): voi
   p.rr(407, 1743, 673, 1752, 4, WHITE); // home indicator
 }
 
-/** The cover, mirrored outwards, heavily blurred and with more contrast: 300 x 300 standing for 600 x 600. */
-function backdrop(cover: Cover): HTMLCanvasElement {
-  const N = 300;
-  const src = canvas(150, 150);
-  src.drawImage(shrink(cover.image, 0, 0, cover.image.width, 150), 0, 0);
-  const s = src.getImageData(0, 0, 150, 150).data;
-  const mirror = (i: number) => (i < 75 ? 74 - i : i < 225 ? i - 75 : 374 - i);
-  let a = new Float32Array(N * N * 3);
-  let b = new Float32Array(N * N * 3);
-  for (let y = 0; y < N; y++) for (let x = 0; x < N; x++) for (let c = 0; c < 3; c++) a[(y * N + x) * 3 + c] = s[(mirror(y) * 150 + mirror(x)) * 4 + c];
-  const R = 51;
-  const kernel = Float32Array.from({ length: R * 2 + 1 }, (_, i) => Math.exp(-((i - R) ** 2) / (2 * 17 * 17)));
-  const sum = kernel.reduce((p, q) => p + q);
-  for (const [dx, dy] of [[1, 0], [0, 1]]) {
-    for (let y = 0; y < N; y++) {
-      for (let x = 0; x < N; x++) {
-        let [r, g, bl] = [0, 0, 0];
-        for (let k = -R; k <= R; k++) {
-          const px = Math.min(N - 1, Math.max(0, x + k * dx));
-          const py = Math.min(N - 1, Math.max(0, y + k * dy));
-          const i = (py * N + px) * 3;
-          const w = kernel[k + R];
-          r += a[i] * w;
-          g += a[i + 1] * w;
-          bl += a[i + 2] * w;
-        }
-        const o = (y * N + x) * 3;
-        b[o] = r / sum;
-        b[o + 1] = g / sum;
-        b[o + 2] = bl / sum;
-      }
-    }
-    [a, b] = [b, a];
+// ---------------------------------------------------------------- putting it together
+
+/**
+ * The page only draws letters and icons, because only the page has the fonts. Everything that touches
+ * each pixel happens in one lasting worker, so the page never freezes and the memory is used again.
+ */
+let composer: Worker | null = null;
+let sent: Cover | null = null; // the cover that worker has
+
+async function compose(layout: Format['layout'], ui: ImageBitmap, cover: Cover): Promise<Extract<ComposeReply, { ok: true }>> {
+  composer ??= new Worker(new URL('./compose.worker.ts', import.meta.url), { type: 'module' });
+  const worker = composer;
+  const request: ComposeRequest = { layout, ui, accent: cover.accent, cover: cover === sent ? null : await createImageBitmap(cover.image) };
+  const reply = await new Promise<ComposeReply>((resolve, reject) => {
+    worker.onmessage = (e: MessageEvent<ComposeReply>) => resolve(e.data);
+    worker.onerror = (e) => reject(new Error(e.message || 'The drawing worker did not load.'));
+    worker.postMessage(request, request.cover ? [ui, request.cover] : [ui]);
+  }).catch((e: unknown) => {
+    worker.terminate(); // the next build starts a new one
+    composer = sent = null;
+    throw e;
+  });
+  if (!reply.ok) {
+    sent = null;
+    throw new Error(reply.message);
   }
-  const mean = [0, 0, 0];
-  for (let i = 0; i < a.length; i++) mean[i % 3] += a[i] / (N * N);
-  const out = canvas(N, N);
-  const img = out.createImageData(N, N);
-  for (let i = 0; i < N * N; i++) {
-    for (let c = 0; c < 3; c++) img.data[i * 4 + c] = mean[c] + (a[i * 3 + c] - mean[c]) * 1.35;
-    img.data[i * 4 + 3] = 255;
-  }
-  out.putImageData(img, 0, 0);
-  return out.canvas;
+  sent = cover;
+  return reply;
 }
 
-function phoneScene(cover: Cover, names: Names, total: number): Scene {
-  const c = phonePalette(cover.accent);
-  const tickers: TickerArt[] = [];
-  const body = smooth(PW, PH, (ctx) => drawBody(new Pen(ctx)));
-  const mask = smooth(PW, PH, (ctx) => new Pen(ctx).rr(...SCREEN, 94, WHITE));
-  const ui = smooth(PW, PH, (ctx) => drawScreen(new Pen(ctx), c, names, tickers));
-  drawArt(ui, cover, PHONE_ART, 22);
-
-  const img = body.getImageData(0, 0, PW, PH);
-  const px = img.data;
-  const m = mask.getImageData(0, 0, PW, PH).data;
-  const u = ui.getImageData(0, 0, PW, PH).data;
-  const [ax, ay, n] = PHONE_ART;
-  const art = softBox(PW, PH, ax, ay + 14, ax + n, ay + n + 14, 26);
-  const drop = softBox(PW, PH, 150, 150, 935, 1830, 42);
-  const noise = dither();
-  for (let y = 0, i = 0; y < PH; y++) {
-    const g = gradientAt(c.gradient, Math.min(1, Math.max(0, (y - SCREEN[1]) / (SCREEN[3] - SCREEN[1] - 1))));
-    for (let x = 0; x < PW; x++, i += 4) {
-      const a = px[i + 3] / 255;
-      const s = m[i + 3] / 255;
-      const t = u[i + 3] / 255;
-      const dark = 1 - 0.55 * art.x[x] * art.y[y];
-      const all = 1 - (1 - a) * (1 - 0.42 * drop.x[x] * drop.y[y]); // the phone, or else its shadow on the backdrop
-      const d = noise();
-      for (let k = 0; k < 3; k++) {
-        const screen = g[k] * dark * (1 - t) + u[i + k] * t + d;
-        const solid = px[i + k] * (1 - s) + screen * s;
-        px[i + k] = all > 0 ? (solid * a) / all : 0;
-      }
-      px[i + 3] = all * 255;
-    }
-  }
-  body.putImageData(img, 0, 0);
-
-  const Q = 4;
-  const halo = canvas(PW / Q, PH / Q);
-  const glow = softBox(PW / Q, PH / Q, 134, 117, 949, 1800, 60, Q);
-  const hi = halo.createImageData(PW / Q, PH / Q);
-  const grain = canvas(PW, PH);
-  const gi = grain.createImageData(PW, PH);
-  const rnd = random(5);
-  for (let y = 0, i = 0; y < PH / Q; y++) {
-    for (let x = 0; x < PW / Q; x++, i += 4) {
-      for (let k = 0; k < 3; k++) hi.data[i + k] = c.accent[k];
-      hi.data[i + 3] = glow.x[x] * glow.y[y] * 255;
-    }
-  }
-  for (let i = 0; i < gi.data.length; i += 4) {
-    gi.data[i] = gi.data[i + 1] = gi.data[i + 2] = Math.floor(rnd() * 3);
-    gi.data[i + 3] = 255;
-  }
-  halo.putImageData(hi, 0, 0);
-  grain.putImageData(gi, 0, 0);
-
-  const pitch = (PHONE_VIZ[2] - PHONE_VIZ[0]) / 42;
-  return {
-    W: PW, H: PH, total, tickers,
-    still: body.canvas as unknown as ImageBitmap,
-    prog: { x0: 212, x1: 869, y: 1246, half: 4, knob: 10, timeY: 1281 },
-    digits: label({ px: 20 }, c.soft),
-    viz: { box: PHONE_VIZ, count: 42, radius: pitch * 0.29, top: css(c.light), bottom: css(c.accent.map((v) => Math.min(255, v * 1.12)) as Rgb) },
-    phone: { backdrop: backdrop(cover) as unknown as ImageBitmap, halo: halo.canvas as unknown as ImageBitmap, noise: grain.canvas as unknown as ImageBitmap },
-  };
-}
-
-/** Builds a scene. Fonts for these names must be loaded first (loadFonts). */
+/** Builds a scene, one at a time. Fonts for these names must be loaded first (loadFonts). */
 export async function buildScene(format: Pick<Format, 'layout'>, cover: Cover, names: Names, total: number): Promise<Scene> {
-  const s = format.layout === 'phone' ? phoneScene(cover, names, total) : playerScene(LAYOUTS[format.layout], cover, names, total);
-  // the builders work with canvases; the painter and the worker want bitmaps
-  const freeze = (c: ImageBitmap) => createImageBitmap(c);
-  s.still = await freeze(s.still);
-  s.digits.sheet = await freeze(s.digits.sheet);
-  for (const t of s.tickers) t.strip = await freeze(t.strip);
-  if (s.phone) for (const k of ['backdrop', 'halo', 'noise'] as const) s.phone[k] = await freeze(s.phone[k]);
-  return s;
+  let moving: Moving = []; // filled again by every band, always with the same names
+  if (format.layout === 'phone') {
+    const c = phonePalette(cover.accent);
+    const [x0, y0, x1, y1] = PHONE.screen;
+    const ui = await smooth(x1 - x0, y1 - y0, (ctx) => {
+      ctx.translate(-x0, -y0);
+      drawScreen(new TextPen(ctx), c, names, (moving = []));
+    });
+    const made = await compose('phone', ui, cover);
+    const pitch = (PHONE.viz[2] - PHONE.viz[0]) / 42;
+    return {
+      W: PHONE.W, H: PHONE.H, total, tickers: await Promise.all(moving.map((make) => make())),
+      still: made.still,
+      prog: { x0: 212, x1: 869, y: 1246, half: 4, knob: 10, timeY: 1281 },
+      digits: await label({ px: 20 }, c.soft),
+      viz: { box: PHONE.viz, count: 42, radius: pitch * 0.29, top: css(c.light), bottom: css(c.accent.map((v) => Math.min(255, v * 1.12)) as Rgb) },
+      phone: made.phone,
+    };
+  }
+  const L: Layout = LAYOUTS[format.layout];
+  const { W, H, K } = L;
+  const c = playerPalette(cover.accent);
+  const ui = await smooth(W, H, (ctx) => drawPlayer(new TextPen(ctx), L, c, names, (moving = [])));
+  const { still } = await compose(format.layout, ui, cover);
+  const pitch = (L.viz[2] - L.viz[0] - (L.vizGap ? L.vizGap[1] - L.vizGap[0] : 0)) / 48;
+  return {
+    W, H, total, still, tickers: await Promise.all(moving.map((make) => make())),
+    prog: { x0: L.prog.x0, x1: L.prog.x1, y: L.prog.y, half: 5 * K, knob: 12 * K, timeY: L.prog.y + Math.round(17 * K) + L.prog.px },
+    digits: await label(L.prog, c.soft),
+    viz: { box: L.viz, gap: L.vizGap, count: 48, radius: pitch * 0.3, top: css(c.light), bottom: css(c.accent) },
+  };
 }
 
 export function closeScene(s: Scene): void {

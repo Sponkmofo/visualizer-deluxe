@@ -1,5 +1,4 @@
 import { css, type Rgb } from './color';
-import { putText, textWidth, type Weight } from './text';
 
 type Point = [number, number];
 
@@ -9,7 +8,7 @@ export class Pen {
   private oy = 0;
   private k = 1;
 
-  constructor(readonly ctx: CanvasRenderingContext2D) {
+  constructor(readonly ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D) {
     ctx.lineCap = ctx.lineJoin = 'round';
   }
 
@@ -68,11 +67,6 @@ export class Pen {
     ctx.lineCap = 'butt';
     ctx.stroke();
     ctx.lineCap = 'round';
-  }
-
-  text(x: number, y: number, text: string, weight: Weight, px: number, fill: Rgb, centered = false): void {
-    this.ctx.fillStyle = css(fill);
-    putText(this.ctx, text, centered ? x - textWidth(this.ctx, text, weight, px) / 2 : x, y, weight, px);
   }
 }
 

@@ -93,6 +93,16 @@ export const LAYOUTS = {
   },
 } satisfies Record<string, Layout>;
 
+/** The phone mock-up. Boxes are x0, y0, x1, y1. */
+export const PHONE = {
+  W: 1080,
+  H: 1920,
+  screen: [170, 153, 913, 1764] as [number, number, number, number],
+  art: [209, 392, 662] as [x: number, y: number, size: number],
+  card: [195, 1556, 888, 1800] as [number, number, number, number],
+  viz: [226, 1582, 857, 1722] as [number, number, number, number],
+};
+
 export type LayoutId = keyof typeof LAYOUTS;
 
 export interface Format {

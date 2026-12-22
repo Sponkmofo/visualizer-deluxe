@@ -34,10 +34,12 @@ export class Painter {
   private strips: { art: TickerArt; ctx: OffscreenCanvasRenderingContext2D }[];
   private small: OffscreenCanvasRenderingContext2D | null;
   private bars: CanvasGradient;
+  private grain: CanvasPattern | null;
 
   constructor(private ctx: Ctx, readonly scene: Scene) {
     this.strips = scene.tickers.map((art) => ({ art, ctx: scratch(art.w, art.h) }));
     this.small = scene.phone ? scratch(scene.W / 4, scene.H / 4) : null;
+    this.grain = scene.phone ? ctx.createPattern(scene.phone.noise, 'repeat') : null;
     this.bars = ctx.createLinearGradient(0, scene.viz.box[1], 0, scene.viz.box[3]);
     this.bars.addColorStop(0, scene.viz.top);
     this.bars.addColorStop(1, scene.viz.bottom);
@@ -85,7 +87,8 @@ export class Painter {
       ctx.globalAlpha = 1;
     }
     ctx.globalCompositeOperation = 'lighter';
-    ctx.drawImage(p.noise, 0, 0);
+    ctx.fillStyle = this.grain!;
+    ctx.fillRect(0, 0, W, H);
     ctx.globalCompositeOperation = 'source-over';
     ctx.drawImage(scene.still, 0, 0);
   }
