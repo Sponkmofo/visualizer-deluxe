@@ -28,6 +28,19 @@ jobs:
           cache: npm
       - run: npm ci
       - run: npm run build
+      # A page that is already open loads some scripts later, under the names they had in its own version.
+      # Keep those of earlier versions online for 30 days, or an update breaks every open page.
+      - uses: actions/cache@v6
+        with:
+          path: kept
+          key: kept-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: kept-
+      - run: |
+          mkdir -p kept
+          cp dist/assets/*.js dist/assets/*.css kept/
+          find kept -type f -mtime +30 -delete
+          cp --update=none kept/* dist/assets/
+          ls kept | wc -l
       - uses: actions/configure-pages@v6
       - uses: actions/upload-pages-artifact@v5
         with:

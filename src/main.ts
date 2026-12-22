@@ -1,5 +1,5 @@
 import './style.css';
-import { loadAudio, type LoadedAudio } from './audio/load';
+import { loadAudio, SongError, takeFile, type LoadedAudio } from './audio/load';
 import { Player } from './audio/player';
 import { SITE_NAME } from './config';
 import { blankCover, coverFrom, searchCover } from './cover';
@@ -130,7 +130,6 @@ function show(): void {
   $<HTMLButtonElement>('choose').disabled = phase === 'loading' || !canRender;
   $('choose').textContent = phase === 'loading' ? 'Reading the song…' : 'Choose a song';
   $('render').hidden = $('other').hidden = phase !== 'edit';
-  $<HTMLButtonElement>('render').disabled = !currentCover();
   $('working').hidden = phase !== 'rendering';
   $('done').hidden = phase !== 'done';
   video.hidden = phase !== 'done';
@@ -195,10 +194,11 @@ async function openSong(file: File): Promise<void> {
   try {
     await checked; // a song can be dropped before the browser has answered
     if (!canRender || job.signal.aborted) return;
-    const [tags, loaded] = await Promise.all([readTags(file), loadAudio(file, fps, job.signal)]);
+    const song = await takeFile(file);
+    const [tags, loaded] = await Promise.all([readTags(song), loadAudio(song, fps, job.signal)]);
     const cover = tags.picture ? await coverFrom(tags.picture).catch(() => null) : null;
     if (job.signal.aborted) return;
-    if (loaded.pcm.frames < 4410) throw new Error('Too short.');
+    if (loaded.pcm.frames < 4410) throw new SongError('short');
     audio = loaded;
     player.load(loaded.pcm);
     fields.title.value = tags.title;
@@ -209,19 +209,39 @@ async function openSong(file: File): Promise<void> {
     coverChanged('');
     say('Song loaded.');
     if (!cover) void lookForCover();
-    if (!calm.matches) {
-      await player.play();
-      show();
-    }
+    if (!calm.matches) await listen();
   } catch (e) {
     if (job.signal.aborted) return;
     console.error(e);
     go('empty');
-    complain('This browser can’t read that file. Try an MP3, M4A, FLAC, WAV or Ogg song.');
+    complain(trouble(e));
   }
 }
 
+function trouble(e: unknown): string {
+  switch (e instanceof SongError ? e.why : '') {
+    case 'unreadable':
+      return isPhone
+        ? 'Your phone didn’t hand over that file. If it’s in Google Drive or another app, download it to the phone first, then choose it from Downloads.'
+        : 'That file is empty or can’t be opened. If it’s in a cloud folder, download it first.';
+    case 'undecodable':
+      return 'This browser can’t read that file. Try an MP3, M4A, FLAC, WAV or Ogg song.';
+    case 'outdated':
+      return 'Part of this page didn’t load. Check your connection, reload the page and choose the song again.';
+    case 'short':
+      return 'That song is too short to make a video.';
+  }
+  return `The song didn’t open. Reload the page and try again. (${e instanceof Error ? `${e.name}: ${e.message}` : String(e)})`;
+}
+
+/** Starts the preview. A device that refuses to play sound can still render. */
+async function listen(): Promise<void> {
+  await player.play().catch((e: unknown) => console.warn('No preview sound.', e));
+  show();
+}
+
 let searched = '';
+let searching = false;
 async function lookForCover(): Promise<void> {
   const { title, artist, album } = names();
   const key = [artist, album || title].join('\n');
@@ -230,11 +250,13 @@ async function lookForCover(): Promise<void> {
   searchJob.abort();
   const job = (searchJob = new AbortController());
   if (!ownCover) $('coverNote').textContent = 'Looking for a cover online…';
+  searching = true;
   const found = await searchCover(artist, album, title, job.signal);
   if (job.signal.aborted) return;
+  searching = false;
   foundCover = found?.cover ?? null;
   if (ownCover) return show();
-  coverChanged(found ? `Cover found on ${found.source}` : 'No cover found. Add one to render.');
+  coverChanged(found ? `Cover found on ${found.source}` : 'No cover found. Add one, or render with this record.');
 }
 
 async function openCover(file: File): Promise<void> {
@@ -280,12 +302,19 @@ function fileName(): string {
 }
 
 async function render(): Promise<void> {
-  if (phase !== 'edit' || !audio || !currentCover()) return;
+  if (phase !== 'edit' || !audio) return;
   const job = (renderJob = new AbortController());
   complain('');
   clearTimeout(later);
   player.pause();
   dropResult();
+  if (searching) {
+    // a cover arriving now would swap the picture in the middle of the video
+    searchJob.abort();
+    searching = false;
+    searched = '';
+    if (!ownCover) $('coverNote').textContent = '';
+  }
   frameTime = 0;
   const bar = $<HTMLProgressElement>('bar');
   bar.value = 0;
@@ -382,8 +411,8 @@ for (const f of FORMATS) {
 
 $('tap').addEventListener('click', async () => {
   if (phase === 'empty') return pick($('songFile'));
-  if (player.playing) player.pause();
-  else await player.play();
+  if (!player.playing) return listen();
+  player.pause();
   show();
 });
 player.onend = () => {
@@ -416,6 +445,7 @@ $('again').addEventListener('click', () => {
   dropResult();
   go('edit');
   paint();
+  if (!currentCover() && !searched) void lookForCover(); // rendering had interrupted the search
 });
 
 let dragDepth = 0;

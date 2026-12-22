@@ -4,7 +4,7 @@ Turns one song into a music-player video, entirely in the browser. Drop a song, 
 
 Formats: 3:4, 9:16, 9:16 on a phone, 1:1. Input: MP3, M4A/AAC, FLAC, WAV, Ogg, Opus.
 
-Works in current Chrome, Edge and Safari, on computers and phones. If a song has no cover, its artist and album (or title) are sent to Apple Music and MusicBrainz to find one. That is the only outside request.
+Works in current Chrome, Edge and Safari, on computers and phones. If a song has no cover, its artist and album (or title) are sent to Apple Music and MusicBrainz to find one. That is the only outside request. Without a cover, the video shows a plain record.
 
 ## Development
 
