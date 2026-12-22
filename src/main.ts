@@ -313,7 +313,9 @@ async function render(): Promise<void> {
     link.href = result.url;
     link.download = file.name;
     $('fileInfo').textContent = `${file.name}, ${(file.size / 1e6).toFixed(file.size < 1e7 ? 1 : 0)} MB`;
-    $('share').hidden = !navigator.canShare?.({ files: [file] });
+    const shares = !!navigator.canShare?.({ files: [file] });
+    $('share').hidden = !shares || file.size > shareLimit;
+    $('tooBig').hidden = !shares || file.size <= shareLimit;
     go('done');
     say('Your video is ready.');
     $('doneTitle').focus({ preventScroll: true });
@@ -338,6 +340,9 @@ async function render(): Promise<void> {
   }
 }
 
+// Chrome, Edge and other Chromium browsers refuse to share more than 50 MB, but canShare() does not say so
+const shareLimit = 'userAgentData' in navigator || /\bChrome\//.test(navigator.userAgent) ? 50 * 1024 * 1024 : Infinity;
+
 async function share(): Promise<void> {
   if (!result) return;
   complain('');
@@ -345,7 +350,7 @@ async function share(): Promise<void> {
     await navigator.share({ files: [result.file] });
   } catch (e) {
     if (e instanceof DOMException && e.name === 'AbortError') return; // the user closed the sheet
-    complain('Sharing didn’t work, the video may be too large for it. Use Download instead.');
+    complain('Sharing didn’t work. Download the video, then share it from your gallery or files.');
   }
 }
 
@@ -387,7 +392,6 @@ player.onend = () => {
 };
 $('choose').addEventListener('click', () => pick($('songFile')));
 $('other').addEventListener('click', () => pick($('songFile')));
-$('fresh').addEventListener('click', () => pick($('songFile')));
 $('changeCover').addEventListener('click', () => pick($('coverFile')));
 $('resetCover').addEventListener('click', () => {
   ownCover = null;
