@@ -1,0 +1,443 @@
+import './style.css';
+import { loadAudio, type LoadedAudio } from './audio/load';
+import { Player } from './audio/player';
+import { SITE_NAME } from './config';
+import { blankCover, coverFrom, searchCover } from './cover';
+import { Cancelled, cleanUp, exportVideo, lowOnSpace } from './export/export';
+import { isPhone, pickFps } from './export/support';
+import { css, playerPalette } from './render/color';
+import { FORMATS } from './render/layouts';
+import { Painter } from './render/painter';
+import { buildScene, closeScene, type Cover, type Names, type Scene } from './render/scene';
+import { loadFonts } from './render/text';
+import { readTags } from './tags';
+
+const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+const canvas = $<HTMLCanvasElement>('preview');
+const video = $<HTMLVideoElement>('video');
+const fields = { title: $<HTMLInputElement>('title'), artist: $<HTMLInputElement>('artist'), album: $<HTMLInputElement>('album') };
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+
+document.title = SITE_NAME;
+
+type Phase = 'empty' | 'loading' | 'edit' | 'rendering' | 'done';
+let phase: Phase = 'empty';
+let format = FORMATS.find((f) => f.id === remembered()) ?? FORMATS[0];
+let fps: 30 | 60 = 30; // settled by `checked`
+let canRender = true;
+let audio: LoadedAudio | null = null;
+/** The embedded or found cover, and the user's own choice, which wins. */
+let foundCover: Cover | null = null;
+let ownCover: Cover | null = null;
+let result: { file: File; url: string } | null = null;
+let songJob = new AbortController(); // everything that belongs to the current song
+let searchJob = new AbortController();
+let renderJob: AbortController | null = null;
+const player = new Player();
+const blank = blankCover();
+
+function remembered(): string | null {
+  try {
+    return localStorage.getItem('format');
+  } catch {
+    return null;
+  }
+}
+
+// ---------------------------------------------------------------- preview
+
+let painter: Painter | null = null;
+let building = 0;
+let frameTime = 0; // position shown while rendering
+
+const currentCover = () => ownCover ?? foundCover;
+const names = (): Names => ({ title: fields.title.value.trim(), artist: fields.artist.value.trim(), album: fields.album.value.trim() });
+const sample: Names = { title: 'Your song', artist: 'Your artist name', album: 'Your album' };
+
+/** Builds the scene for what is on the page now. Returns null if a newer build has started meanwhile. */
+async function makeScene(): Promise<Scene | null> {
+  const id = ++building;
+  const cover = currentCover() ?? blank;
+  const text = audio ? names() : sample;
+  await loadFonts(Object.values(text));
+  if (id !== building) return null;
+  const scene = await buildScene(format, cover, text, audio ? player.duration : 214);
+  if (id === building) return scene;
+  closeScene(scene);
+  return null;
+}
+
+async function refresh(): Promise<void> {
+  const scene = await makeScene();
+  if (!scene) return;
+  const old = painter?.scene;
+  canvas.width = scene.W;
+  canvas.height = scene.H;
+  $('frame').style.setProperty('--r', String(scene.W / scene.H));
+  painter = new Painter(canvas.getContext('2d')!, scene);
+  if (old) closeScene(old);
+  tint();
+  paint();
+}
+
+let later = 0;
+function refreshSoon(): void {
+  clearTimeout(later);
+  later = window.setTimeout(() => void refresh(), 120);
+}
+
+/** The page wears the colours of the current cover. */
+function tint(): void {
+  const c = playerPalette((currentCover() ?? blank).accent);
+  const root = document.documentElement.style;
+  const set = { top: c.gradient[0], mid: c.gradient[1], low: c.gradient[2], soft: c.soft, light: c.light, ink: c.ink, card: c.card };
+  for (const [k, v] of Object.entries(set)) root.setProperty(`--${k}`, css(v));
+  document.querySelector('meta[name=theme-color]')!.setAttribute('content', css(c.gradient[0]));
+}
+
+function paint(): void {
+  if (!painter) return;
+  const n = painter.scene.viz.count;
+  if (!audio) {
+    // a gentle made-up song for the empty page
+    const t = calm.matches ? 41 : 41 + performance.now() / 1000;
+    const bars = Float32Array.from({ length: n }, (_, i) => {
+      const wave = Math.sin(i * 0.9 + t * 1.7) * Math.sin(i * 0.37 - t * 1.1) + 0.5 * Math.sin(i * 1.7 + t * 2.3);
+      return 0.42 + 0.2 * wave;
+    });
+    painter.paint(t % painter.scene.total, bars, 0.2);
+    return;
+  }
+  const t = phase === 'rendering' ? frameTime : player.time;
+  const a = audio.analysis;
+  const f = Math.min(a.frames - 1, Math.floor(t * a.fps + 1e-3));
+  painter.paint(t, (n === 48 ? a.bars48 : a.bars42).subarray(f * n, f * n + n), a.bass[f]);
+}
+
+function loop(): void {
+  if (phase === 'edit' ? player.playing : phase === 'empty' && !calm.matches) paint();
+  requestAnimationFrame(loop);
+}
+
+// ---------------------------------------------------------------- page state
+
+function show(): void {
+  const song = phase === 'edit' || phase === 'rendering' || phase === 'done';
+  document.body.classList.toggle('has-song', song);
+  $('form').hidden = phase === 'rendering' || phase === 'done';
+  $('details').hidden = phase !== 'edit';
+  $('choose').hidden = phase === 'edit';
+  $<HTMLButtonElement>('choose').disabled = phase === 'loading' || !canRender;
+  $('choose').textContent = phase === 'loading' ? 'Reading the song…' : 'Choose a song';
+  $('render').hidden = $('other').hidden = phase !== 'edit';
+  $<HTMLButtonElement>('render').disabled = !currentCover();
+  $('working').hidden = phase !== 'rendering';
+  $('done').hidden = phase !== 'done';
+  video.hidden = phase !== 'done';
+  canvas.hidden = phase === 'done';
+
+  const tap = $<HTMLButtonElement>('tap');
+  tap.hidden = phase === 'rendering' || phase === 'done' || !canRender;
+  tap.disabled = phase === 'loading';
+  $('drop').hidden = phase !== 'empty' && phase !== 'loading';
+  $('drop').firstElementChild!.textContent = phase === 'loading' ? 'Reading the song…' : 'Drop a song here';
+  $('drop').lastElementChild!.textContent = phase === 'loading' ? '' : 'or tap to choose';
+  $('play').toggleAttribute('hidden', phase !== 'edit' || player.playing);
+  $('tapLabel').textContent = phase === 'edit' ? (player.playing ? 'Pause preview' : 'Play preview') : '';
+
+  const cover = currentCover();
+  $('changeCover').textContent = cover ? 'Change cover' : 'Add a cover';
+  $('resetCover').hidden = !ownCover || !foundCover;
+}
+
+function go(next: Phase): void {
+  phase = next;
+  show();
+}
+
+function complain(text: string): void {
+  $('message').textContent = text;
+  $('message').hidden = !text;
+}
+
+const say = (text: string) => ($('status').textContent = text);
+
+function coverChanged(note?: string): void {
+  if (note !== undefined) $('coverNote').textContent = note;
+  $<HTMLImageElement>('thumb').src = shrinkUrl(currentCover() ?? blank);
+  show();
+  void refresh();
+}
+
+function shrinkUrl(c: Cover): string {
+  const s = document.createElement('canvas');
+  s.width = s.height = 168;
+  const ctx = s.getContext('2d')!;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(c.image, 0, 0, 168, 168);
+  return s.toDataURL('image/jpeg', 0.9);
+}
+
+// ---------------------------------------------------------------- song and cover
+
+async function openSong(file: File): Promise<void> {
+  if (!canRender || phase === 'rendering') return;
+  songJob.abort();
+  searchJob.abort();
+  const job = (songJob = new AbortController());
+  complain('');
+  dropResult();
+  player.load(null);
+  audio = null;
+  foundCover = ownCover = null;
+  go('loading');
+  void refresh();
+  try {
+    await checked; // a song can be dropped before the browser has answered
+    if (!canRender || job.signal.aborted) return;
+    const [tags, loaded] = await Promise.all([readTags(file), loadAudio(file, fps, job.signal)]);
+    const cover = tags.picture ? await coverFrom(tags.picture).catch(() => null) : null;
+    if (job.signal.aborted) return;
+    if (loaded.pcm.frames < 4410) throw new Error('Too short.');
+    audio = loaded;
+    player.load(loaded.pcm);
+    fields.title.value = tags.title;
+    fields.artist.value = tags.artist;
+    fields.album.value = tags.album;
+    foundCover = cover;
+    go('edit');
+    coverChanged('');
+    say('Song loaded.');
+    if (!cover) void lookForCover();
+    if (!calm.matches) {
+      await player.play();
+      show();
+    }
+  } catch (e) {
+    if (job.signal.aborted) return;
+    console.error(e);
+    go('empty');
+    complain('This browser can’t read that file. Try an MP3, M4A, FLAC, WAV or Ogg song.');
+  }
+}
+
+let searched = '';
+async function lookForCover(): Promise<void> {
+  const { title, artist, album } = names();
+  const key = [artist, album || title].join('\n');
+  if (key === searched && foundCover) return;
+  searched = key;
+  searchJob.abort();
+  const job = (searchJob = new AbortController());
+  if (!ownCover) $('coverNote').textContent = 'Looking for a cover online…';
+  const found = await searchCover(artist, album, title, job.signal);
+  if (job.signal.aborted) return;
+  foundCover = found?.cover ?? null;
+  if (ownCover) return show();
+  coverChanged(found ? `Cover found on ${found.source}` : 'No cover found. Add one to render.');
+}
+
+async function openCover(file: File): Promise<void> {
+  try {
+    ownCover = await coverFrom(file);
+    complain('');
+    coverChanged('Your own cover');
+  } catch {
+    complain('That image can’t be read. Try a JPEG, PNG or WebP.');
+  }
+}
+
+function pick(input: HTMLInputElement): void {
+  input.value = ''; // so the same file can be chosen again
+  input.click();
+}
+
+function receive(files: FileList | null | undefined): void {
+  for (const f of files ?? []) {
+    if (f.type.startsWith('image/')) {
+      if (phase === 'edit') void openCover(f);
+    } else return void openSong(f);
+  }
+}
+
+// ---------------------------------------------------------------- render
+
+function dropResult(): void {
+  video.removeAttribute('src');
+  video.load();
+  if (result) URL.revokeObjectURL(result.url);
+  result = null;
+}
+
+const nice = (s: number) => (s < 60 ? `${Math.max(1, Math.round(s))} s` : `${Math.floor(s / 60)} min ${String(Math.round(s % 60)).padStart(2, '0')} s`);
+
+function fileName(): string {
+  const { title, artist } = names();
+  const base = [artist, title].filter(Boolean).join(' - ') || 'Song';
+  // eslint-disable-next-line no-control-regex
+  const safe = base.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 150).trim();
+  return `${safe} (${format.file}).mp4`;
+}
+
+async function render(): Promise<void> {
+  if (phase !== 'edit' || !audio || !currentCover()) return;
+  const job = (renderJob = new AbortController());
+  complain('');
+  clearTimeout(later);
+  player.pause();
+  dropResult();
+  frameTime = 0;
+  const bar = $<HTMLProgressElement>('bar');
+  bar.value = 0;
+  $('percent').textContent = 'Rendering 0%';
+  $('left').textContent = 'Working out how long this takes…';
+  $('keep').textContent = isPhone ? 'Keep this page open and the screen on.' : 'Keep this page open.';
+  go('rendering');
+  const seconds = player.duration;
+  const started = performance.now();
+  try {
+    await refresh(); // whatever was typed last must be in the video
+    if (!painter) throw new Error('No scene.');
+    if (await lowOnSpace(seconds, fps)) $('keep').textContent += ' Storage space is low, so this may not fit.';
+    const file = await exportVideo(painter.scene, audio, fileName(), job.signal, (time, share) => {
+      frameTime = time;
+      paint();
+      bar.value = share;
+      $('percent').textContent = `Rendering ${Math.floor(share * 100)}%`;
+      const spent = (performance.now() - started) / 1000;
+      if (spent > 3 && share > 0) $('left').textContent = `About ${nice((spent / share) * (1 - share))} left`;
+    });
+    result = { file, url: URL.createObjectURL(file) };
+    video.src = result.url;
+    const link = $<HTMLAnchorElement>('download');
+    link.href = result.url;
+    link.download = file.name;
+    $('fileInfo').textContent = `${file.name}, ${(file.size / 1e6).toFixed(file.size < 1e7 ? 1 : 0)} MB`;
+    $('share').hidden = !navigator.canShare?.({ files: [file] });
+    go('done');
+    say('Your video is ready.');
+    $('doneTitle').focus({ preventScroll: true });
+  } catch (e) {
+    go('edit');
+    if (e instanceof Cancelled) {
+      say('Rendering cancelled.');
+      return;
+    }
+    console.error(e);
+    const name = e instanceof Error ? e.name : '';
+    complain(
+      name === 'QuotaExceededError'
+        ? 'There isn’t enough free storage for this video. Free some space and try again.'
+        : isPhone
+          ? 'Rendering stopped. This can happen when the page goes to the background. Keep it open and try again.'
+          : 'Rendering stopped unexpectedly. Try again, or use the latest Chrome, Edge or Safari.',
+    );
+  } finally {
+    renderJob = null;
+    paint();
+  }
+}
+
+async function share(): Promise<void> {
+  if (!result) return;
+  complain('');
+  try {
+    await navigator.share({ files: [result.file] });
+  } catch (e) {
+    if (e instanceof DOMException && e.name === 'AbortError') return; // the user closed the sheet
+    complain('Sharing didn’t work, the video may be too large for it. Use Download instead.');
+  }
+}
+
+// ---------------------------------------------------------------- wiring
+
+for (const f of FORMATS) {
+  const label = document.createElement('label');
+  label.className = 'format';
+  label.dataset.id = f.id;
+  const input = Object.assign(document.createElement('input'), { type: 'radio', name: 'format', value: f.id, checked: f === format });
+  const box = Object.assign(document.createElement('span'), { className: 'box' });
+  const shape = document.createElement('i');
+  const k = 34 / Math.max(...f.size);
+  shape.style.width = `${f.size[0] * k}px`;
+  shape.style.height = `${f.size[1] * k}px`;
+  box.append(shape, Object.assign(document.createElement('b'), { textContent: f.label }), ' ', Object.assign(document.createElement('small'), { textContent: f.hint }));
+  input.addEventListener('change', () => {
+    format = f;
+    try {
+      localStorage.setItem('format', f.id);
+    } catch {
+      // storage is blocked: the choice just isn't remembered
+    }
+    void refresh();
+  });
+  label.append(input, box);
+  $('formats').append(label);
+}
+
+$('tap').addEventListener('click', async () => {
+  if (phase === 'empty') return pick($('songFile'));
+  if (player.playing) player.pause();
+  else await player.play();
+  show();
+});
+player.onend = () => {
+  show();
+  paint();
+};
+$('choose').addEventListener('click', () => pick($('songFile')));
+$('other').addEventListener('click', () => pick($('songFile')));
+$('fresh').addEventListener('click', () => pick($('songFile')));
+$('changeCover').addEventListener('click', () => pick($('coverFile')));
+$('resetCover').addEventListener('click', () => {
+  ownCover = null;
+  coverChanged('');
+});
+$<HTMLInputElement>('songFile').addEventListener('change', (e) => receive((e.target as HTMLInputElement).files));
+$<HTMLInputElement>('coverFile').addEventListener('change', (e) => receive((e.target as HTMLInputElement).files));
+for (const f of Object.values(fields)) {
+  f.addEventListener('input', refreshSoon);
+  f.addEventListener('change', () => {
+    if (phase === 'edit' && !currentCover()) void lookForCover();
+  });
+}
+$('form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  void render();
+});
+$('cancel').addEventListener('click', () => renderJob?.abort());
+$('share').addEventListener('click', () => void share());
+$('again').addEventListener('click', () => {
+  complain('');
+  dropResult();
+  go('edit');
+  paint();
+});
+
+let dragDepth = 0;
+const carriesFiles = (e: DragEvent) => e.dataTransfer?.types.includes('Files');
+addEventListener('dragenter', (e) => carriesFiles(e) && document.body.classList.toggle('dragging', ++dragDepth > 0));
+addEventListener('dragleave', (e) => carriesFiles(e) && document.body.classList.toggle('dragging', --dragDepth > 0));
+addEventListener('dragover', (e) => carriesFiles(e) && e.preventDefault());
+addEventListener('drop', (e) => {
+  if (!carriesFiles(e)) return;
+  e.preventDefault();
+  dragDepth = 0;
+  document.body.classList.remove('dragging');
+  receive(e.dataTransfer?.files);
+});
+addEventListener('beforeunload', (e) => {
+  if (phase === 'rendering') e.preventDefault();
+});
+
+show();
+void refresh().then(loop);
+void cleanUp();
+const checked = pickFps().then((f) => {
+  if (f) fps = f;
+  else {
+    canRender = false;
+    go('empty');
+    complain('This browser can’t make videos. Try the latest Chrome, Edge or Safari.');
+  }
+});

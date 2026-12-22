@@ -1,0 +1,17 @@
+node_modules/
+dist/
+*.log
+# Private or local-only: reference frames show someone else's cover art; never commit songs or renders
+/reference/
+/local/
+/tests/out/
+*.flac
+*.mp3
+*.m4a
+*.wav
+*.ogg
+*.opus
+*.mp4
+.claude/
+# Internal design brief
+/DESIGN.md

@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Visualizer Deluxe</title>
+    <meta name="description" content="Turn a song into a music-player video for Shorts, Reels, TikTok or your feed. Free, private, and made entirely on your device." />
+    <meta name="theme-color" content="#3f4a5c" />
+    <meta property="og:title" content="Visualizer Deluxe" />
+    <meta property="og:description" content="Drop a song, get a music-player video. Nothing is uploaded." />
+    <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+    <script type="module" src="/src/main.ts"></script>
+  </head>
+  <body>
+    <main>
+      <section class="stage" aria-label="Preview">
+        <div class="frame" id="frame">
+          <canvas id="preview" aria-hidden="true"></canvas>
+          <video id="video" controls playsinline hidden></video>
+          <button type="button" id="tap" class="tap">
+            <span id="drop" class="drop"><strong>Drop a song here</strong><span>or tap to choose</span></span>
+            <svg id="play" class="play" viewBox="0 0 64 64" aria-hidden="true" hidden><circle cx="32" cy="32" r="32" /><path d="M26 20.5v23L45 32z" /></svg>
+            <span id="tapLabel" class="sr"></span>
+          </button>
+        </div>
+      </section>
+
+      <section class="panel" aria-label="Video settings">
+        <header>
+          <h1>Visualizer Deluxe</h1>
+          <p>Turn one song into a music-player video. It is made on your device and never uploaded.</p>
+        </header>
+
+        <p id="message" class="message" role="alert" hidden></p>
+
+        <form id="form" novalidate>
+          <fieldset class="formats">
+            <legend>Format</legend>
+            <div id="formats"></div>
+          </fieldset>
+
+          <div id="details" class="details" hidden>
+            <div class="cover">
+              <img id="thumb" alt="" width="84" height="84" />
+              <div>
+                <button type="button" id="changeCover" class="quiet">Change cover</button>
+                <button type="button" id="resetCover" class="quiet" hidden>Use the original</button>
+                <p id="coverNote" role="status"></p>
+              </div>
+            </div>
+            <label>Title <input id="title" maxlength="200" autocomplete="off" spellcheck="false" /></label>
+            <label>Artist <input id="artist" maxlength="200" autocomplete="off" spellcheck="false" /></label>
+            <label>Album <input id="album" maxlength="200" autocomplete="off" spellcheck="false" /></label>
+          </div>
+
+          <div class="go">
+            <button type="button" id="choose" class="main">Choose a song</button>
+            <button type="submit" id="render" class="main" hidden>Render video</button>
+          </div>
+          <button type="button" id="other" class="quiet" hidden>Choose another song</button>
+        </form>
+
+        <div id="working" class="working" hidden>
+          <label for="bar" id="percent">Rendering</label>
+          <progress id="bar" max="1" value="0"></progress>
+          <p id="left"></p>
+          <p id="keep"></p>
+          <button type="button" id="cancel" class="second">Cancel</button>
+        </div>
+
+        <div id="done" class="done" hidden>
+          <h2 id="doneTitle" tabindex="-1">Your video is ready</h2>
+          <p id="fileInfo"></p>
+          <div class="pair">
+            <button type="button" id="share" class="main">Share</button>
+            <a id="download" class="main">Download</a>
+          </div>
+          <div class="pair">
+            <button type="button" id="again" class="second">Make another</button>
+            <button type="button" id="fresh" class="second">New song</button>
+          </div>
+        </div>
+
+        <p id="status" class="sr" role="status"></p>
+
+        <footer>
+          <p>If a song has no cover, its artist and album (or title) are sent to Apple Music and MusicBrainz to find one. Nothing else leaves this page.</p>
+          <p><a href="https://www.youtube.com/@SponkWave" target="_blank" rel="noopener">made by Sponk Wave</a></p>
+        </footer>
+      </section>
+    </main>
+    <input type="file" id="songFile" class="sr" tabindex="-1" aria-hidden="true" accept="audio/*,.flac,.mp3,.m4a,.aac,.ogg,.opus,.wav" />
+    <input type="file" id="coverFile" class="sr" tabindex="-1" aria-hidden="true" accept="image/jpeg,image/png,image/webp" />
+    <noscript>This page makes videos with JavaScript. Please turn it on.</noscript>
+  </body>
+</html>
