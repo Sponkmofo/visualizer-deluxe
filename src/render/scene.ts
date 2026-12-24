@@ -1,7 +1,7 @@
-import { shrink } from './bitmap';
-import { css, phonePalette, playerPalette, type Accent, type Palette, type Rgb } from './color';
-import type { ComposeReply, ComposeRequest } from './compose.worker';
-import { LAYOUTS, PHONE, type Format, type Layout } from './layouts';
+import { bitmaps, shrink } from './bitmap';
+import { css, hsv, phonePalette, playerPalette, type Accent, type Palette, type Rgb } from './color';
+import type { Back, Composed, ComposeReply, ComposeRequest, Vinyl } from './compose.worker';
+import { LAYOUTS, PHONE, type Layout, type LookId } from './layouts';
 import { bend, Pen } from './pen';
 import { putText, textWidth, type Weight } from './text';
 
@@ -35,14 +35,33 @@ export interface Scene {
   W: number;
   H: number;
   total: number;
-  /** All that never moves. Opaque for the player layouts, see-through around the phone for the mock-up. */
+  /** All that never moves. See-through where a moving background shows. */
   still: ImageBitmap;
+  back?: Back;
+  vinyl?: Vinyl;
   tickers: TickerArt[];
-  prog: { x0: number; x1: number; y: number; half: number; knob: number; timeY: number };
+  prog: {
+    x0: number;
+    x1: number;
+    y: number;
+    half: number;
+    knob: number; // 0: no knob
+    time: { y: number; left: [x: number, right: boolean]; right: [x: number, right: boolean] };
+    /** The right-hand time is the song's length instead of what is left. */
+    length: boolean;
+  };
   digits: DigitArt;
-  viz: { box: [number, number, number, number]; gap?: [number, number]; count: 48 | 42; radius: number; top: string; bottom: string };
-  /** `noise` is a small tile that repeats. */
-  phone?: { backdrop: ImageBitmap; halo: ImageBitmap; noise: ImageBitmap };
+  viz: Spectrum | null;
+}
+
+export interface Spectrum {
+  /** bars: from the bottom of the box. line: one glowing line. ring: around the record. */
+  kind: 'bars' | 'line' | 'ring';
+  box: [number, number, number, number];
+  count: 48 | 42;
+  radius: number;
+  top: string;
+  bottom: string;
 }
 
 export interface DigitArt {
@@ -146,45 +165,20 @@ class TextPen extends Pen {
 function namer(pen: TextPen, tickers: Moving) {
   return (text: string, x: number, y: number, weight: Weight, px: number, color: Rgb, max: number, centered = false) => {
     if (!text) return;
+    const least = px * (px > 64 ? 0.55 : 0.85); // big titles have room to shrink
     let size = px;
-    while (textWidth(pen.ctx, text, weight, size) > max && size > px * 0.85) size -= 1 / 3;
+    while (textWidth(pen.ctx, text, weight, size) > max && size > least) size -= 1 / 3;
     if (textWidth(pen.ctx, text, weight, size) <= max) pen.text(x, y, text, weight, size, color, centered);
     else tickers.push(() => ticker(text, Math.round(centered ? x - max / 2 : x), y, weight, px, color, Math.round(max)));
   };
 }
 
-function drawPlayer(p: TextPen, L: Layout, c: Palette, names: Names, tickers: Moving): void {
-  const { K, head, ctrl } = L;
-  const name = namer(p, tickers);
-
-  if (head.icons) {
-    p.at(head.left, head.y, K).line([[2, -8], [20, 10], [38, -8]], 5, WHITE);
-    p.at(head.right, head.y, K);
-    for (let i = 0; i < 3; i++) p.disc(-34 + i * 15, 0, 3.8, WHITE);
-  }
-  p.at(0, 0);
-  const mid = head.align === 'center';
-  if (names.album) {
-    p.text(head.x, head.y - 16, 'PLAYING FROM ALBUM', 500, head.px[0], c.soft, mid);
-    name(names.album, head.x, head.y - 9 + head.px[1], 600, head.px[1], WHITE, head.width, mid);
-  }
-
-  const [tx, ty, tpx, tw] = L.title;
-  const [ax, ay, apx, aw] = L.artist;
-  name(names.title, tx, ty, 700, tpx, WHITE, tw);
-  name(names.artist, ax, ay, 400, apx, c.soft, aw);
-  if (L.check) {
-    p.at(...L.check, K).disc(0, 0, 24, c.light);
-    p.line([[-11, 1], [-3, 9], [12, -7]], 4.6, c.ink);
-  }
-  const { x0, x1, y } = L.prog;
-  p.at(0, 0).rr(x0, y - 5 * K, x1, y + 5 * K, 5 * K, c.track);
-
-  // transport
+function transport(p: TextPen, { ctrl, K }: Layout, ink: Rgb): void {
+  if (!ctrl) return;
   const w = 4.2;
   p.at(ctrl.mid, ctrl.y, K).disc(0, 0, 58, WHITE);
   for (const q of [-1, 1]) {
-    p.at(ctrl.mid, ctrl.y, K).rr(q * 11.5 - 6, -22, q * 11.5 + 6, 22, 2.5, c.ink);
+    p.at(ctrl.mid, ctrl.y, K).rr(q * 11.5 - 6, -22, q * 11.5 + 6, 22, 2.5, ink);
     p.at(ctrl.mid + q * ctrl.skip, ctrl.y, K).poly([[q * -16, -20], [q * -16, 20], [q * 16, 0]], 2.5, WHITE);
     p.rr(q * 21.5 - 3.6, -23, q * 21.5 + 3.6, 23, 2, WHITE);
   }
@@ -196,6 +190,36 @@ function drawPlayer(p: TextPen, L: Layout, c: Palette, names: Names, tickers: Mo
   p.at(ctrl.right - 40 * K, ctrl.y, K);
   p.line([...bend(11, 4, 90, 180, 9), ...bend(11, -4, 180, 270, 9), ...bend(29, -4, 270, 360, 9), ...bend(29, 4, 0, 90, 9), [20, 13]], w, WHITE);
   p.line([[26, 6], [19, 13], [26, 20]], w, WHITE);
+}
+
+function tick(p: TextPen, { check, K }: Layout, disc: Rgb, ink: Rgb): void {
+  if (!check) return;
+  p.at(...check, K).disc(0, 0, 24, disc);
+  p.line([[-11, 1], [-3, 9], [12, -7]], 4.6, ink);
+}
+
+function drawPlayer(p: TextPen, L: Layout, c: Palette, names: Names, tickers: Moving): void {
+  const { K, head } = L;
+  const name = namer(p, tickers);
+
+  if (head?.icons) {
+    p.at(head.left, head.y, K).line([[2, -8], [20, 10], [38, -8]], 5, WHITE);
+    p.at(head.right, head.y, K);
+    for (let i = 0; i < 3; i++) p.disc(-34 + i * 15, 0, 3.8, WHITE);
+  }
+  p.at(0, 0);
+  if (head && names.album) {
+    p.text(head.x, head.y - 16, 'PLAYING FROM ALBUM', 500, head.px[0], c.soft, head.center);
+    name(names.album, head.x, head.y - 9 + head.px[1], 600, head.px[1], WHITE, head.width, head.center);
+  }
+  const [tx, ty, tpx, tw] = L.title;
+  const [ax, ay, apx, aw] = L.artist;
+  name(names.title, tx, ty, 700, tpx, WHITE, tw);
+  name(names.artist, ax, ay, 400, apx, c.soft, aw);
+  tick(p, L, c.light, c.ink);
+  const { x0, x1, y, half } = L.prog;
+  p.at(0, 0).rr(x0, y - half, x1, y + half, half, c.track);
+  transport(p, L, c.ink);
 
   if (L.vol) {
     const { x0: a, x1: b, y: v } = L.vol;
@@ -208,11 +232,71 @@ function drawPlayer(p: TextPen, L: Layout, c: Palette, names: Names, tickers: Mo
   if (L.card) p.at(0, 0).rr(...L.card, 30, c.card);
 }
 
+/** Names and controls for all looks that sit on a picture instead of a plain gradient. */
+function drawOver(p: TextPen, L: Layout, c: Colors, names: Names, tickers: Moving): void {
+  const name = namer(p, tickers);
+  if (L.album) name(names.album, ...lineOf(L.album), 500, L.album[2], c.faint, L.album[3], L.center);
+  name(names.title, ...lineOf(L.title), 700, L.title[2], WHITE, L.title[3], L.center);
+  name(names.artist, ...lineOf(L.artist), 400, L.artist[2], c.soft, L.artist[3], L.center);
+  tick(p, L, c.light, c.ink);
+  const { x0, x1, y, half } = L.prog;
+  p.at(0, 0).rr(x0, y - half, x1, y + half, half, WHITE, 0.28);
+  transport(p, L, c.ink);
+}
+const lineOf = (l: [number, number, number, number]): [number, number] => [l[0], l[1]];
+
+/** The gallery wall: a title as large as two lines allow, with the album above and the artist below. */
+function drawGallery(p: TextPen, L: Layout, c: Colors, names: Names, tickers: Moving): void {
+  const name = namer(p, tickers);
+  const [x, middle, most, width] = L.title;
+  const { lines, px } = wrap(p.ctx, names.title, most, width);
+  const step = Math.round(px * 1.08);
+  let y = middle - (lines.length - 1) * Math.round(step / 2);
+  name(names.album, L.album![0], y - Math.round(px * 1.12), 500, L.album![2], c.faint, L.album![3]);
+  for (const line of lines) {
+    name(line, x - 4, y, 700, px, WHITE, width + 4);
+    y += step;
+  }
+  name(names.artist, L.artist[0], y - step + L.artist[1], 400, L.artist[2], c.faint, L.artist[3]);
+  const { x0, x1, y: at, half } = L.prog;
+  p.at(0, 0).rr(x0, at - half, x1, at + half, half, c.faint, 0.28);
+}
+
+/** Largest size at which a title fits in two lines, or three calmer ones. A word too long for a line is left to slide. */
+function wrap(ctx: CanvasRenderingContext2D, text: string, most: number, width: number): { lines: string[]; px: number } {
+  // East Asian text may break between any two letters
+  const parts = text.match(/[\u3041-\u30ff\u3400-\u9fff\uff00-\uffef]|[^\s\u3041-\u30ff\u3400-\u9fff\uff00-\uffef]+|\s+/g) ?? [];
+  const fit = (px: number) => {
+    const lines = [''];
+    for (const part of parts) {
+      const longer = lines[lines.length - 1] + part;
+      if (textWidth(ctx, longer.trim(), 700, px) <= width || !lines[lines.length - 1].trim()) lines[lines.length - 1] = longer;
+      else lines.push(part);
+    }
+    return lines.map((l) => l.trim()).filter(Boolean);
+  };
+  for (const [from, to, count] of [[most, 70, 2], [84, 50, 3]]) {
+    for (let px = from; px >= to; px -= 2) {
+      const lines = fit(px);
+      if (lines.length <= count && lines.every((l) => textWidth(ctx, l, 700, px) <= width)) return { lines, px };
+    }
+  }
+  return { lines: text ? [text] : [], px: 84 };
+}
+
+interface Colors {
+  soft: Rgb;
+  faint: Rgb;
+  light: Rgb;
+  ink: Rgb;
+}
+
 // ---------------------------------------------------------------- phone mock-up
 
-function drawScreen(p: TextPen, c: Palette, names: Names, tickers: Moving): void {
+function drawScreen(p: TextPen, c: Palette, names: Names, tickers: Moving, full: boolean): void {
   const name = namer(p, tickers);
-  p.rr(...PHONE.card, 26, c.card);
+  if (full) p.rr(...PHONE.card, 26, WHITE, 0.12);
+  else p.rr(...PHONE.card, 26, c.card);
 
   // status bar
   p.text(307, 216, '9:41', 600, 33, WHITE, true);
@@ -230,10 +314,13 @@ function drawScreen(p: TextPen, c: Palette, names: Names, tickers: Moving): void
   p.rr(805.5, 195.5, 842.5, 211.5, 4, WHITE);
   p.rr(848, 199, 851, 208, 1.5, WHITE, 0.59);
 
-  // header
-  p.line([[208, 304], [222.5, 318], [237, 304]], 4, WHITE);
-  for (let i = 0; i < 3; i++) p.disc(845 + i * 13, 310, 3, WHITE);
-  if (names.album) {
+  // header; with the cover up there the album goes above the title
+  if (full) name(names.album, 212, 1084, 500, 23, c.soft, 590);
+  else {
+    p.line([[208, 304], [222.5, 318], [237, 304]], 4, WHITE);
+    for (let i = 0; i < 3; i++) p.disc(845 + i * 13, 310, 3, WHITE);
+  }
+  if (!full && names.album) {
     p.text(540, 296, 'PLAYING FROM ALBUM', 500, 16, c.soft, true);
     name(names.album, 540, 324, 600, 22, WHITE, 540, true);
   }
@@ -278,10 +365,10 @@ function drawScreen(p: TextPen, c: Palette, names: Names, tickers: Moving): void
 let composer: Worker | null = null;
 let sent: Cover | null = null; // the cover that worker has
 
-async function compose(layout: Format['layout'], ui: ImageBitmap, cover: Cover): Promise<Extract<ComposeReply, { ok: true }>> {
+async function compose(look: LookId, ui: ImageBitmap, cover: Cover): Promise<Composed> {
   composer ??= new Worker(new URL('./compose.worker.ts', import.meta.url), { type: 'module' });
   const worker = composer;
-  const request: ComposeRequest = { layout, ui, accent: cover.accent, cover: cover === sent ? null : await createImageBitmap(cover.image) };
+  const request: ComposeRequest = { look, ui, accent: cover.accent, cover: cover === sent ? null : await createImageBitmap(cover.image) };
   const reply = await new Promise<ComposeReply>((resolve, reject) => {
     worker.onmessage = (e: MessageEvent<ComposeReply>) => resolve(e.data);
     worker.onerror = (e) => reject(new Error(e.message || 'The drawing worker did not load.'));
@@ -296,44 +383,71 @@ async function compose(layout: Format['layout'], ui: ImageBitmap, cover: Cover):
     throw new Error(reply.message);
   }
   sent = cover;
-  return reply;
+  return reply.made;
 }
 
 /** Builds a scene, one at a time. Fonts for these names must be loaded first (loadFonts). */
-export async function buildScene(format: Pick<Format, 'layout'>, cover: Cover, names: Names, total: number): Promise<Scene> {
+export async function buildScene(look: LookId, cover: Cover, names: Names, total: number): Promise<Scene> {
   let moving: Moving = []; // filled again by every band, always with the same names
-  if (format.layout === 'phone') {
+  const slide = () => Promise.all(moving.map((make) => make()));
+  const { h, s } = cover.accent;
+
+  if (look === 'phone' || look === 'phoneFull' || look === 'phoneGlass') {
+    const full = look === 'phoneFull';
     const c = phonePalette(cover.accent);
     const [x0, y0, x1, y1] = PHONE.screen;
     const ui = await smooth(x1 - x0, y1 - y0, (ctx) => {
       ctx.translate(-x0, -y0);
-      drawScreen(new TextPen(ctx), c, names, (moving = []));
+      drawScreen(new TextPen(ctx), c, names, (moving = []), full);
     });
-    const made = await compose('phone', ui, cover);
+    const made = await compose(look, ui, cover);
     const pitch = (PHONE.viz[2] - PHONE.viz[0]) / 42;
     return {
-      W: PHONE.W, H: PHONE.H, total, tickers: await Promise.all(moving.map((make) => make())),
-      still: made.still,
-      prog: { x0: 212, x1: 869, y: 1246, half: 4, knob: 10, timeY: 1281 },
+      ...made,
+      W: PHONE.W, H: PHONE.H, total, tickers: await slide(),
+      prog: { x0: 212, x1: 869, y: 1246, half: 4, knob: 10, time: { y: 1281, left: [212, false], right: [869, true] }, length: false },
       digits: await label({ px: 20 }, c.soft),
-      viz: { box: PHONE.viz, count: 42, radius: pitch * 0.29, top: css(c.light), bottom: css(c.accent.map((v) => Math.min(255, v * 1.12)) as Rgb) },
-      phone: made.phone,
+      viz: { kind: 'bars', box: PHONE.viz, count: 42, radius: pitch * 0.29, top: css(c.light), bottom: css(c.accent.map((v) => Math.min(255, v * 1.12)) as Rgb) },
     };
   }
-  const L: Layout = LAYOUTS[format.layout];
-  const { W, H, K } = L;
+
+  const L: Layout = LAYOUTS[look];
+  const { W, H, K, kind, prog } = L;
   const c = playerPalette(cover.accent);
-  const ui = await smooth(W, H, (ctx) => drawPlayer(new TextPen(ctx), L, c, names, (moving = [])));
-  const { still } = await compose(format.layout, ui, cover);
-  const pitch = (L.viz[2] - L.viz[0] - (L.vizGap ? L.vizGap[1] - L.vizGap[0] : 0)) / 48;
+  const over: Colors = { soft: hsv(h, s * 0.18, 0.88), faint: hsv(h, s * 0.25, kind === 'glass' ? 0.72 : 0.78), light: c.light, ink: c.ink };
+  const ui = await smooth(W, H, (ctx) => {
+    const pen = new TextPen(ctx);
+    moving = [];
+    if (kind === 'player') drawPlayer(pen, L, c, names, moving);
+    else if (kind === 'gallery') drawGallery(pen, L, over, names, moving);
+    else drawOver(pen, L, over, names, moving);
+  });
+  const made = await compose(look, ui, cover);
+  const below = prog.y + Math.round(kind === 'gallery' ? 21 : 17 * K) + prog.px;
   return {
-    W, H, total, still, tickers: await Promise.all(moving.map((make) => make())),
-    prog: { x0: L.prog.x0, x1: L.prog.x1, y: L.prog.y, half: 5 * K, knob: 12 * K, timeY: L.prog.y + Math.round(17 * K) + L.prog.px },
-    digits: await label(L.prog, c.soft),
-    viz: { box: L.viz, gap: L.vizGap, count: 48, radius: pitch * 0.3, top: css(c.light), bottom: css(c.accent) },
+    ...made,
+    W, H, total, tickers: await slide(),
+    prog: {
+      x0: prog.x0, x1: prog.x1, y: prog.y, half: prog.half, knob: prog.knob,
+      time: prog.beside
+        ? { y: prog.y + Math.round(prog.px * 0.36), left: [prog.x0 - 30, true], right: [prog.x1 + 30, false] }
+        : { y: below, left: [prog.x0, false], right: [prog.x1, true] },
+      length: kind === 'glass' || kind === 'gallery',
+    },
+    digits: await label(prog, kind === 'player' ? c.soft : kind === 'gallery' ? over.faint : over.soft),
+    viz: spectrum(L, made.vinyl, c, cover.accent),
   };
 }
 
+function spectrum({ kind, viz }: Layout, vinyl: Vinyl | undefined, c: Palette, { h, s }: Accent): Spectrum | null {
+  if (vinyl) return { kind: 'ring', box: [vinyl.edge, 0, 1080, 0], count: 48, radius: 3.2, top: css(c.light), bottom: css(hsv(h, s * 0.9, 1)) };
+  if (!viz) return null; // the ribs of the glass are the spectrum
+  if (kind === 'gallery') return { kind: 'line', box: viz, count: 48, radius: 1.5, top: css(hsv(h, s * 0.28, 1)), bottom: css(hsv(h, s, 1), 0.1) };
+  const pitch = (viz[2] - viz[0]) / 48;
+  if (kind === 'full') return { kind: 'bars', box: viz, count: 48, radius: pitch * 0.32, top: css(hsv(h, s * 0.2, 1), 0.85), bottom: css(hsv(h, s * 0.75, 1), 0.34) };
+  return { kind: 'bars', box: viz, count: 48, radius: pitch * 0.3, top: css(c.light), bottom: css(c.accent) };
+}
+
 export function closeScene(s: Scene): void {
-  for (const b of [s.still, s.digits.sheet, ...s.tickers.map((t) => t.strip), ...Object.values(s.phone ?? {})]) b.close();
+  for (const b of bitmaps(s)) b.close();
 }

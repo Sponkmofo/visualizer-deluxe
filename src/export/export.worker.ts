@@ -1,6 +1,6 @@
 import { AudioSample, AudioSampleSource, BufferTarget, canEncodeAudio, Mp4OutputFormat, Output, Quality, StreamTarget, type StreamTargetChunk, VideoSample, VideoSampleSource } from 'mediabunny';
 import type { Analysis } from '../audio/dsp';
-import { AUDIO_BITRATE, QUANTIZER, videoBitrate } from '../config';
+import { AUDIO_BITRATE, QUANTIZER, QUANTIZER_MOVING, videoBitrate } from '../config';
 import { Painter } from '../render/painter';
 import type { Scene } from '../render/scene';
 import { pickVideo } from './support';
@@ -105,8 +105,8 @@ async function render({ scene, analysis, frames, temp }: Job): Promise<void> {
   }
 
   const canvas = new OffscreenCanvas(scene.W, scene.H);
-  // pixels are read back every frame; the phone mock-up redraws everything, which the graphics card does faster
-  const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: !scene.phone })!;
+  // pixels are read back every frame; moving backgrounds redraw everything, which the graphics card does faster
+  const ctx = canvas.getContext('2d', { alpha: false, willReadFrequently: !scene.back })!;
   const painter = new Painter(ctx, scene);
   const yuv = new YuvPicture(scene.W, scene.H);
   const { target, memory } = await openTarget(temp);
@@ -117,7 +117,7 @@ async function render({ scene, analysis, frames, temp }: Job): Promise<void> {
     hardwareAcceleration: video.hardwareAcceleration,
     latencyMode: 'quality',
     // Constant quality keeps the still cover equally sharp in every frame. Encoders without it get a bitrate.
-    quality: new Quality({ quantizer: QUANTIZER, bitrate: videoBitrate(fps), bitrateMode: 'variable' }),
+    quality: new Quality({ quantizer: scene.vinyl || scene.back?.kind === 'glass' ? QUANTIZER_MOVING : QUANTIZER, bitrate: videoBitrate(fps), bitrateMode: 'variable' }),
     keyFrameInterval: 10, // the cover never moves, so more key frames only waste space
   });
   const sound = new AudioSampleSource({ codec: 'aac', quality: audioQuality });
@@ -126,7 +126,7 @@ async function render({ scene, analysis, frames, temp }: Job): Promise<void> {
 
   try {
     await output.start();
-    const n = scene.viz.count;
+    const n = scene.viz?.count ?? 48;
     const levels = n === 48 ? analysis.bars48 : analysis.bars42;
     let heard = 0;
     let breath = performance.now();
@@ -149,7 +149,7 @@ async function render({ scene, analysis, frames, temp }: Job): Promise<void> {
         sample.close();
         heard = to;
       }
-      painter.paint(t, levels.subarray(i * n, i * n + n), analysis.bass[i]);
+      painter.paint(t, levels.subarray(i * n, i * n + n), analysis.bass[i], analysis.energy[i]);
       yuv.update(ctx, painter.changed);
       const shot = new VideoSample(yuv.frame(t, Math.min(1 / fps, total - t)));
       await picture.add(shot); // waits whenever the encoder falls behind

@@ -52,7 +52,7 @@ self.onmessage = async ({ data }: MessageEvent<SongRequest>) => {
     }
     pcm = trimSilence(pcm);
     const analysis = analyse(pcm, data.fps);
-    reply({ kind: 'done', pcm, analysis }, [pcm.data.buffer, analysis.bars48.buffer, analysis.bars42.buffer, analysis.bass.buffer]);
+    reply({ kind: 'done', pcm, analysis }, [pcm.data.buffer, analysis.bars48.buffer, analysis.bars42.buffer, analysis.bass.buffer, analysis.energy.buffer]);
   } catch (e) {
     reply({ kind: 'error', message: e instanceof Error ? e.message : String(e) });
   }

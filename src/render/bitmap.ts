@@ -26,3 +26,10 @@ export function shrink(src: CanvasImageSource, sx: number, sy: number, side: num
     [cur, x, y, size] = [c.canvas, 0, 0, next];
   }
 }
+
+/** Every bitmap inside a scene or a part of one, however deep. */
+export function bitmaps(from: unknown): ImageBitmap[] {
+  if (from instanceof ImageBitmap) return [from];
+  if (typeof from !== 'object' || from === null) return [];
+  return Object.values(from).flatMap(bitmaps);
+}

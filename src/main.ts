@@ -6,7 +6,7 @@ import { blankCover, coverFrom, searchCover } from './cover';
 import { Cancelled, cleanUp, exportVideo, lowOnSpace } from './export/export';
 import { isPhone, pickFps } from './export/support';
 import { css, playerPalette } from './render/color';
-import { FORMATS } from './render/layouts';
+import { FORMATS, type Style } from './render/layouts';
 import { Painter } from './render/painter';
 import { buildScene, closeScene, type Cover, type Names, type Scene } from './render/scene';
 import { loadFonts } from './render/text';
@@ -22,7 +22,8 @@ document.title = SITE_NAME;
 
 type Phase = 'empty' | 'loading' | 'edit' | 'rendering' | 'done';
 let phase: Phase = 'empty';
-let format = FORMATS.find((f) => f.id === remembered()) ?? FORMATS[0];
+let format = FORMATS.find((f) => f.id === remembered('format')) ?? FORMATS[0];
+let style = lastStyle();
 let fps: 30 | 60 = 30; // settled by `checked`
 let canRender = true;
 let audio: LoadedAudio | null = null;
@@ -36,12 +37,26 @@ let renderJob: AbortController | null = null;
 const player = new Player();
 const blank = blankCover();
 
-function remembered(): string | null {
+function remembered(key: string): string | null {
   try {
-    return localStorage.getItem('format');
+    return localStorage.getItem(key);
   } catch {
     return null;
   }
+}
+
+function remember(key: string, value: string): void {
+  try {
+    localStorage.setItem(key, value);
+  } catch {
+    // storage is blocked: the choice just isn't remembered
+  }
+}
+
+/** The style last used with this format, else its first one. */
+function lastStyle(): Style {
+  const id = remembered(`style-${format.id}`);
+  return format.styles.find((s) => s.id === id) ?? format.styles[0];
 }
 
 // ---------------------------------------------------------------- preview
@@ -77,42 +92,49 @@ function refresh(): Promise<void> {
 
 const redraw = () => void refresh().catch((e: unknown) => console.error('The preview could not be drawn.', e));
 
-/** The finished scene of each format, as long as cover and names stay the same: going back to a format is then free. */
+/** Finished scenes, the latest last, as long as cover and names stay the same: going back to one is then free. */
 const kept = new Map<string, Scene>();
+const KEEP = isPhone ? 3 : 6;
 let keptFor: { cover: Cover; words: string } | null = null;
 
 async function rebuild(): Promise<void> {
-  const { layout } = format;
+  const { look } = style;
   const cover = currentCover() ?? blank;
   const text = audio ? names() : sample;
   const total = audio ? player.duration : 214;
   const words = JSON.stringify([text, total]);
   const same = keptFor?.cover === cover && keptFor.words === words;
-  let scene = same ? kept.get(layout) : undefined;
+  let scene = same ? kept.get(look) : undefined;
   if (!scene) {
     await loadFonts(Object.values(text));
-    scene = await buildScene({ layout }, cover, text, total);
+    scene = await buildScene(look, cover, text, total);
   }
   const stale = same ? [] : [...kept.values()];
   if (!same) {
     kept.clear();
     keptFor = { cover, words };
   }
-  kept.set(layout, scene);
+  kept.delete(look);
+  kept.set(look, scene);
   if (canvas.width !== scene.W || canvas.height !== scene.H) [canvas.width, canvas.height] = [scene.W, scene.H];
   $('frame').style.setProperty('--r', String(scene.W / scene.H));
   painter = new Painter(canvas.getContext('2d')!, scene);
   stale.forEach(closeScene);
+  for (const [old, unused] of kept) {
+    if (kept.size <= KEEP) break;
+    closeScene(unused);
+    kept.delete(old);
+  }
   tint();
   paint();
 }
 
 /** Leaves only the scene on show: rendering needs the memory more. */
 function keepOnlyCurrent(): void {
-  for (const [layout, scene] of kept) {
+  for (const [look, scene] of kept) {
     if (scene === painter?.scene) continue;
     closeScene(scene);
-    kept.delete(layout);
+    kept.delete(look);
   }
 }
 
@@ -133,7 +155,7 @@ function tint(): void {
 
 function paint(): void {
   if (!painter) return;
-  const n = painter.scene.viz.count;
+  const n = painter.scene.viz?.count ?? 48;
   if (!audio) {
     // a gentle made-up song for the empty page
     const t = calm.matches ? 41 : 41 + performance.now() / 1000;
@@ -141,13 +163,13 @@ function paint(): void {
       const wave = Math.sin(i * 0.9 + t * 1.7) * Math.sin(i * 0.37 - t * 1.1) + 0.5 * Math.sin(i * 1.7 + t * 2.3);
       return 0.42 + 0.2 * wave;
     });
-    painter.paint(t % painter.scene.total, bars, 0.2);
+    painter.paint(t % painter.scene.total, bars, 0.2, 0.42);
     return;
   }
   const t = phase === 'rendering' ? frameTime : player.time;
   const a = audio.analysis;
   const f = Math.min(a.frames - 1, Math.floor(t * a.fps + 1e-3));
-  painter.paint(t, (n === 48 ? a.bars48 : a.bars42).subarray(f * n, f * n + n), a.bass[f]);
+  painter.paint(t, (n === 48 ? a.bars48 : a.bars42).subarray(f * n, f * n + n), a.bass[f], a.energy[f]);
 }
 
 let painted = 0;
@@ -339,7 +361,8 @@ function fileName(): string {
   const base = [artist, title].filter(Boolean).join(' - ') || 'Song';
   // eslint-disable-next-line no-control-regex
   const safe = base.replace(/[\\/:*?"<>|\u0000-\u001f]/g, '_').slice(0, 150).trim();
-  return `${safe} (${format.file}).mp4`;
+  const look = style === format.styles[0] ? '' : ` ${style.label}`; // so that several styles of a song don't share a name
+  return `${safe} (${format.file}${look}).mp4`;
 }
 
 async function render(): Promise<void> {
@@ -440,16 +463,31 @@ for (const f of FORMATS) {
   box.append(shape, Object.assign(document.createElement('b'), { textContent: f.label }), ' ', Object.assign(document.createElement('small'), { textContent: f.hint }));
   input.addEventListener('change', () => {
     format = f;
-    try {
-      localStorage.setItem('format', f.id);
-    } catch {
-      // storage is blocked: the choice just isn't remembered
-    }
+    style = lastStyle();
+    remember('format', f.id);
+    listStyles();
     redraw();
   });
   label.append(input, box);
   $('formats').append(label);
 }
+
+function listStyles(): void {
+  $('styles').replaceChildren(
+    ...format.styles.map((s) => {
+      const label = document.createElement('label');
+      const input = Object.assign(document.createElement('input'), { type: 'radio', name: 'style', value: s.id, checked: s === style });
+      input.addEventListener('change', () => {
+        style = s;
+        remember(`style-${format.id}`, s.id);
+        redraw();
+      });
+      label.append(input, Object.assign(document.createElement('span'), { textContent: s.label }));
+      return label;
+    }),
+  );
+}
+listStyles();
 
 $('tap').addEventListener('click', async () => {
   if (phase === 'empty') return pick($('songFile'));

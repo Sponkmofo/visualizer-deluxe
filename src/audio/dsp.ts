@@ -23,6 +23,8 @@ export interface Analysis {
   bars42: Float32Array<ArrayBuffer>;
   /** One value per frame, for the phone mock-up's glow and backdrop. */
   bass: Float32Array<ArrayBuffer>;
+  /** How full the sound is, following slowly: one value per frame, for light that swells with the music. */
+  energy: Float32Array<ArrayBuffer>;
 }
 
 /** First and one-past-last frame to keep. Silence inside the song is never touched. */
@@ -237,20 +239,25 @@ export function analyse(pcm: Pcm, fps: number): Analysis {
     bars48: new Float32Array(frames * 48),
     bars42: new Float32Array(frames * 42),
     bass: new Float32Array(frames),
+    energy: new Float32Array(frames),
   };
   const k = 60 / fps;
   const [rise, fall, bassRise, bassFall] = [0.4, 0.87, 0.55, 0.91].map((v) => 1 - v ** k);
+  const follow = 1 - 0.9 ** k;
   let bass = 0;
+  let energy = 0;
   for (let f = -Math.trunc(fps); f < frames; f++) {
     spec.at(Math.max(0, f / fps));
     b48.step(spec.mag, rise, fall);
     b42.step(spec.mag, rise, fall);
     const b = Math.min(1, Math.max(0, (bassOf() - bassLo) / (bassHi - bassLo + 1e-9)));
     bass += (b - bass) * (b > bass ? bassRise : bassFall);
+    energy += (b48.cur.reduce((p, q) => p + q) / 48 - energy) * follow;
     if (f >= 0) {
       out.bars48.set(b48.cur, f * 48);
       out.bars42.set(b42.cur, f * 42);
       out.bass[f] = bass;
+      out.energy[f] = energy;
     }
   }
   return out;
