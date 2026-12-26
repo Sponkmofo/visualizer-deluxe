@@ -154,6 +154,8 @@ export type LookId = LayoutId | 'phone' | 'phoneFull' | 'phoneGlass';
 export interface Style {
   id: string;
   label: string;
+  /** For the button, when the full name is too long for four in a row. */
+  short?: string;
   look: LookId;
 }
 
@@ -169,7 +171,7 @@ export interface Format {
 
 const others = (full: LookId, ribbed: LookId): Style[] => [
   { id: 'full', label: 'Full cover', look: full },
-  { id: 'glass', label: 'Fluted glass', look: ribbed },
+  { id: 'glass', label: 'Fluted glass', short: 'Glass', look: ribbed },
 ];
 
 export const FORMATS: Format[] = [
@@ -179,6 +181,6 @@ export const FORMATS: Format[] = [
   { id: '1x1', label: '1:1', hint: 'Square', file: '1x1', size: [1080, 1080], styles: [{ id: 'record', label: 'Record', look: 'record' }, ...others('fullSquare', 'glassSquare')] },
   {
     id: '16x9', label: '16:9', hint: 'YouTube', file: '16x9', size: [1920, 1080],
-    styles: [{ id: 'gallery', label: 'Gallery wall', look: 'gallery' }, { id: 'open', label: 'Open spectrum', look: 'open' }, ...others('fullWide', 'glassWide')],
+    styles: [{ id: 'gallery', label: 'Gallery wall', short: 'Gallery', look: 'gallery' }, { id: 'open', label: 'Open spectrum', short: 'Spectrum', look: 'open' }, ...others('fullWide', 'glassWide')],
   },
 ];

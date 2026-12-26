@@ -117,7 +117,7 @@ async function rebuild(): Promise<void> {
   kept.delete(look);
   kept.set(look, scene);
   if (canvas.width !== scene.W || canvas.height !== scene.H) [canvas.width, canvas.height] = [scene.W, scene.H];
-  $('frame').style.setProperty('--r', String(scene.W / scene.H));
+  shapeFrame(scene.W / scene.H);
   painter = new Painter(canvas.getContext('2d')!, scene);
   stale.forEach(closeScene);
   for (const [old, unused] of kept) {
@@ -128,6 +128,8 @@ async function rebuild(): Promise<void> {
   tint();
   paint();
 }
+
+const shapeFrame = (r: number) => $('frame').style.setProperty('--r', String(r));
 
 /** Leaves only the scene on show: rendering needs the memory more. */
 function keepOnlyCurrent(): void {
@@ -192,7 +194,8 @@ function show(): void {
   $('choose').hidden = phase === 'edit';
   $<HTMLButtonElement>('choose').disabled = phase === 'loading' || !canRender;
   $('choose').textContent = phase === 'loading' ? 'Reading the song…' : 'Choose a song';
-  $('render').hidden = $('other').hidden = phase !== 'edit';
+  $('render').hidden = $('tabs').hidden = $('other').hidden = phase !== 'edit';
+  $('intro').hidden = phase === 'edit';
   $('working').hidden = phase !== 'rendering';
   $('done').hidden = phase !== 'done';
   video.hidden = phase !== 'done';
@@ -202,13 +205,15 @@ function show(): void {
   tap.hidden = phase === 'rendering' || phase === 'done' || !canRender;
   tap.disabled = phase === 'loading';
   $('drop').hidden = phase !== 'empty' && phase !== 'loading';
+  $('drop').classList.toggle('busy', phase === 'loading');
   $('drop').firstElementChild!.textContent = phase === 'loading' ? 'Reading the song…' : 'Drop a song here';
-  $('drop').lastElementChild!.textContent = phase === 'loading' ? '' : 'or tap to choose';
+  $('drop').lastElementChild!.textContent = phase === 'loading' ? '' : 'or click to choose';
   $('play').toggleAttribute('hidden', phase !== 'edit' || player.playing);
-  $('tapLabel').textContent = phase === 'edit' ? (player.playing ? 'Pause preview' : 'Play preview') : '';
+  $('tapLabel').textContent = phase === 'edit' ? (player.playing ? 'Pause preview' : 'Play preview') : phase === 'loading' ? 'Reading the song…' : 'Choose a song';
 
   const cover = currentCover();
   $('changeCover').textContent = cover ? 'Change cover' : 'Add a cover';
+  $('coverButton').ariaLabel = $('changeCover').textContent;
   $('resetCover').hidden = !ownCover || !foundCover;
 }
 
@@ -268,6 +273,7 @@ async function openSong(file: File): Promise<void> {
     fields.artist.value = tags.artist;
     fields.album.value = tags.album;
     foundCover = cover;
+    openTab('look');
     go('edit');
     coverChanged('');
     say('Song loaded.');
@@ -319,7 +325,7 @@ async function lookForCover(): Promise<void> {
   searching = false;
   foundCover = found?.cover ?? null;
   if (ownCover) return show();
-  coverChanged(found ? `Cover found on ${found.source}` : 'No cover found. Add one, or render with this record.');
+  coverChanged(found ? `Cover found on ${found.source}` : 'No cover found, using a record');
 }
 
 async function openCover(file: File): Promise<void> {
@@ -406,7 +412,8 @@ async function render(): Promise<void> {
     const link = $<HTMLAnchorElement>('download');
     link.href = result.url;
     link.download = file.name;
-    $('fileInfo').textContent = `${file.name}, ${(file.size / 1e6).toFixed(file.size < 1e7 ? 1 : 0)} MB`;
+    $('fileInfo').textContent = `${(file.size / 1e6).toFixed(file.size < 1e7 ? 1 : 0)} MB: ${file.name}`;
+    video.poster = canvas.toDataURL('image/jpeg', 0.85); // browsers show black until the video plays
     const shares = !!navigator.canShare?.({ files: [file] });
     $('share').hidden = !shares || file.size > shareLimit;
     $('tooBig').hidden = !shares || file.size <= shareLimit;
@@ -457,9 +464,9 @@ for (const f of FORMATS) {
   const input = Object.assign(document.createElement('input'), { type: 'radio', name: 'format', value: f.id, checked: f === format });
   const box = Object.assign(document.createElement('span'), { className: 'box' });
   const shape = document.createElement('i');
-  const k = 34 / Math.max(...f.size);
-  shape.style.width = `${f.size[0] * k}px`;
-  shape.style.height = `${f.size[1] * k}px`;
+  const [w, h] = f.size.map((side) => side / Math.max(...f.size));
+  shape.style.width = `calc(var(--icon) * ${w})`;
+  shape.style.height = `calc(var(--icon) * ${h})`;
   box.append(shape, Object.assign(document.createElement('b'), { textContent: f.label }), ' ', Object.assign(document.createElement('small'), { textContent: f.hint }));
   input.addEventListener('change', () => {
     format = f;
@@ -477,12 +484,13 @@ function listStyles(): void {
     ...format.styles.map((s) => {
       const label = document.createElement('label');
       const input = Object.assign(document.createElement('input'), { type: 'radio', name: 'style', value: s.id, checked: s === style });
+      input.ariaLabel = s.label;
       input.addEventListener('change', () => {
         style = s;
         remember(`style-${format.id}`, s.id);
         redraw();
       });
-      label.append(input, Object.assign(document.createElement('span'), { textContent: s.label }));
+      label.append(input, Object.assign(document.createElement('span'), { textContent: s.short ?? s.label }));
       return label;
     }),
   );
@@ -501,7 +509,7 @@ player.onend = () => {
 };
 $('choose').addEventListener('click', () => pick($('songFile')));
 $('other').addEventListener('click', () => pick($('songFile')));
-$('changeCover').addEventListener('click', () => pick($('coverFile')));
+for (const id of ['changeCover', 'coverButton']) $(id).addEventListener('click', () => pick($('coverFile')));
 $('resetCover').addEventListener('click', () => {
   ownCover = null;
   coverChanged('');
@@ -514,6 +522,15 @@ for (const f of Object.values(fields)) {
     if (phase === 'edit' && !currentCover()) void lookForCover();
   });
 }
+// Enter goes to the next field and closes the keyboard after the last one, instead of starting to render
+$('details').addEventListener('keydown', (e) => {
+  if (e.key !== 'Enter' || e.isComposing || !(e.target instanceof HTMLInputElement)) return;
+  e.preventDefault();
+  const all = Object.values(fields);
+  const next = all[all.indexOf(e.target) + 1];
+  if (next) next.focus();
+  else e.target.blur();
+});
 $('form').addEventListener('submit', (e) => {
   e.preventDefault();
   void render();
@@ -527,6 +544,52 @@ $('again').addEventListener('click', () => {
   paint();
   if (!currentCover() && !searched) void lookForCover(); // rendering had interrupted the search
 });
+
+// ---------------------------------------------------------------- phone layout
+
+const tabs = { look: $('lookTab'), details: $('textTab') };
+type Tab = keyof typeof tabs;
+
+/** On phones one group of settings shows at a time. Larger screens show both and have no tabs. */
+function openTab(which: Tab): void {
+  for (const [id, tab] of Object.entries(tabs)) {
+    const on = id === which;
+    tab.ariaSelected = String(on);
+    tab.tabIndex = on ? 0 : -1;
+    $(id).classList.toggle('on', on);
+  }
+}
+for (const [id, tab] of Object.entries(tabs)) {
+  tab.addEventListener('click', () => openTab(id as Tab));
+  tab.addEventListener('keydown', (e) => {
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    const other: Tab = id === 'look' ? 'details' : 'look';
+    openTab(other);
+    tabs[other].focus();
+  });
+}
+
+/**
+ * While the on-screen keyboard is open, the page takes exactly the room above it and shows only preview and text fields.
+ * Browsers differ in what they resize for the keyboard, so this compares with the tallest page seen at this width.
+ */
+const view = window.visualViewport;
+let tallest = { width: innerWidth, height: innerHeight };
+function fitKeyboard(): void {
+  if (!view) return;
+  if (tallest.width !== innerWidth) tallest = { width: innerWidth, height: innerHeight };
+  tallest.height = Math.max(tallest.height, innerHeight);
+  const field = document.activeElement instanceof HTMLInputElement && $('details').contains(document.activeElement);
+  const open = field && view.scale < 1.05 && tallest.height - view.height > 120;
+  const app = $('app');
+  app.classList.toggle('typing', open);
+  app.style.setProperty('--h', open ? `${view.height}px` : '100dvh');
+  app.style.setProperty('--y', open ? `${view.offsetTop}px` : '0px');
+}
+view?.addEventListener('resize', fitKeyboard);
+view?.addEventListener('scroll', fitKeyboard);
+$('details').addEventListener('focusin', fitKeyboard);
+$('details').addEventListener('focusout', () => setTimeout(fitKeyboard));
 
 let dragDepth = 0;
 const carriesFiles = (e: DragEvent) => e.dataTransfer?.types.includes('Files');
@@ -544,6 +607,7 @@ addEventListener('beforeunload', (e) => {
   if (phase === 'rendering') e.preventDefault();
 });
 
+shapeFrame(format.size[0] / format.size[1]);
 show();
 redraw();
 loop();
